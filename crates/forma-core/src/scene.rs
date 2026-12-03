@@ -55,6 +55,7 @@ pub struct Scene {
     parts: BTreeMap<String, Arc<PolyMesh>>,
     last_modified: Option<String>,
     snapshots: BTreeMap<String, SceneSnapshot>,
+    checkpoint_order: std::collections::VecDeque<String>,
     undo_stack: Vec<SceneSnapshot>,
     op_counter: u32,
     /// Length unit of model coordinates (default metre); declared/converted by unit-aware exporters.
@@ -80,6 +81,7 @@ impl Scene {
             parts: BTreeMap::new(),
             last_modified: None,
             snapshots: BTreeMap::new(),
+            checkpoint_order: std::collections::VecDeque::new(),
             undo_stack: Vec::new(),
             op_counter: 0,
             unit: Unit::default(),
@@ -222,8 +224,10 @@ impl Scene {
     }
 
     pub fn checkpoint(&mut self, name: &str) {
-        if !self.snapshots.contains_key(name) && self.snapshots.len() >= 64 {
-            if let Some(oldest) = self.snapshots.keys().next().cloned() {
+        self.checkpoint_order.retain(|tag| tag != name);
+        self.checkpoint_order.push_back(name.to_owned());
+        if self.checkpoint_order.len() > 64 {
+            if let Some(oldest) = self.checkpoint_order.pop_front() {
                 self.snapshots.remove(&oldest);
             }
         }

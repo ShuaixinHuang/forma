@@ -435,7 +435,7 @@ fn bevel_edges_unchecked(
     // General path: chamfer/bevel arbitrary selected edges via vertex-split & corner bridging
     if segments > 1 {
         warnings.push(format!(
-            "bevel: segs={segments} is only supported on prism/rim edges; fell back to 1-segment chamfer"
+            "bevel: segs={segments} requires a supported prism/rim selection or an axis-aligned box; fell back to 1-segment chamfer"
         ));
     }
     let (out, clamped_w) = bevel_general_polyhedron(mesh, &edges, width, op_id)?;

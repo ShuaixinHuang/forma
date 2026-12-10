@@ -243,6 +243,30 @@ function collectExportPaths(args) {
   return out;
 }
 
+const ARG_KINDS = {
+  boolean: ["a boolean", (v) => typeof v === "boolean"],
+  string: ["a string", (v) => typeof v === "string"],
+  size: ["a non-negative integer", (v) => Number.isInteger(v) && v >= 0],
+};
+
+/**
+ * An optional argument: absent or null is undefined; any other value must be of `kind`, so
+ * `"scene": "true"` is an error instead of quietly meaning the default (as in the native server).
+ */
+function optArg(args, key, kind) {
+  const v = args?.[key];
+  if (v == null) return undefined;
+  const [what, ok] = ARG_KINDS[kind];
+  if (!ok(v)) throw new Error(`'${key}' must be ${what}, got ${JSON.stringify(v)}`);
+  return v;
+}
+
+/** A non-empty trimmed string, or undefined. */
+function optStr(args, key) {
+  const s = optArg(args, key, "string")?.trim();
+  return s ? s : undefined;
+}
+
 function pngDimensions(bytes, fallback) {
   if (
     bytes instanceof Uint8Array &&
@@ -373,7 +397,12 @@ async function handleToolCall(engine, session, name, args) {
       }
       const outPaths = collectEvalOutPaths(args);
       for (const p of outPaths) assertInsideRoots(p, "output path");
-      const strict = args.strict == null ? true : Boolean(args.strict);
+      // Every option is read before the code runs, so a wrong type changes nothing.
+      const strict = optArg(args, "strict", "boolean") ?? true;
+      const part = optStr(args, "part") ?? "";
+      const isScene = optArg(args, "scene", "boolean") ?? false;
+      const size = optArg(args, "size", "size") ?? 512;
+      const view = optStr(args, "view") ?? "quad";
       await preloadLocalAssets(session, args.code);
       const obs = session.eval(args.code, { strict });
       const lines = [obs.text];
@@ -384,11 +413,6 @@ async function handleToolCall(engine, session, name, args) {
       if (outPaths.length === 0) {
         return [false, lines.join("\n"), []];
       }
-      const part = typeof args.part === "string" ? args.part.trim() : "";
-      const isScene = args.scene === true;
-      const size = Number.isInteger(args.size) && args.size >= 0 ? args.size : 512;
-      const view =
-        typeof args.view === "string" && args.view.trim().length > 0 ? args.view.trim() : "quad";
       const pngs = [];
       for (const p of outPaths) {
         try {
@@ -409,14 +433,16 @@ async function handleToolCall(engine, session, name, args) {
       return [false, lines.join("\n"), pngs];
     }
     if (name === "inspect") {
-      if (typeof args?.topic === "string" && args.topic.trim().length > 0) {
-        return [false, engine.specTopic(args.topic), []];
+      const topic = optStr(args, "topic");
+      const lint = optArg(args, "lint", "boolean") ?? false;
+      const partName = optStr(args, "part");
+      if (topic) {
+        return [false, engine.specTopic(topic), []];
       }
-      if (args?.lint === true) {
+      if (lint) {
         return [false, session.lint().text, []];
       }
-      if (typeof args?.part === "string" && args.part.trim().length > 0) {
-        const partName = args.part.trim();
+      if (partName) {
         const obsText = session.inspectPart(partName);
         const featText = session.features(partName).text;
         return [false, `${obsText}\n${featText}`, []];
@@ -425,19 +451,18 @@ async function handleToolCall(engine, session, name, args) {
       return [false, obs.text, []];
     }
     if (name === "tx") {
-      const action = typeof args?.action === "string" ? args.action : "";
-      const tag = typeof args?.tag === "string" ? args.tag : "";
+      const action = optArg(args, "action", "string") ?? "";
+      const tag = optStr(args, "tag") ?? "";
       const msg = session.tx(action, tag);
       return [false, msg, []];
     }
     if (name === "export") {
       const paths = collectExportPaths(args);
       for (const p of paths) assertInsideRoots(p, "output path");
-      const part = typeof args.part === "string" ? args.part.trim() : "";
-      const isScene = args.scene === true;
-      const size = Number.isInteger(args.size) && args.size >= 0 ? args.size : 512;
-      const view =
-        typeof args.view === "string" && args.view.trim().length > 0 ? args.view.trim() : "quad";
+      const part = optStr(args, "part") ?? "";
+      const isScene = optArg(args, "scene", "boolean") ?? false;
+      const size = optArg(args, "size", "size") ?? 512;
+      const view = optStr(args, "view") ?? "quad";
       const lines = [];
       const pngs = [];
       for (const p of paths) {

@@ -23,6 +23,8 @@ Exact interface contracts verified against `wrong-nebula/sculta` `v0.4.6` (`crat
 | `tx` | `{ action: "checkpoint" \| "rollback" \| "undo" \| "reset", tag?: string }` | `tag` defaults to `"default"`. Mutates or restores O(1) `Arc<PolyMesh>` scene snapshots (including scalar variables and `Scene.unit`). |
 | `export` | `{ path?: string, paths?: string[], part?: string, scene?: boolean, size?: integer, view?: "quad" \| "front" \| "back" \| "right" \| "left" \| "top" \| "iso" }` | Writes `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.blend` (via local Blender bridge), or `.png` (`size` defaults to `512`). Provide `path` and/or a non-empty `paths` array; omitting both returns `ERR: missing 'path' or non-empty 'paths'`. Named `view` selects the PNG camera. When `scene: true`, exports or renders all named parts together. |
 
+Both servers refuse an argument of the wrong type instead of using its default: `"scene": "true"` returns `ERR: 'scene' must be a boolean, got "true"`, and `eval` refuses before the code runs. `null` is the same as leaving the argument out.
+
 ## JavaScript / TypeScript / Edge WASM API (`sculta`)
 
 Zero runtime dependencies and zero top-level `node:*` imports.

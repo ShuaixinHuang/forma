@@ -994,6 +994,8 @@ struct Parser<'a> {
     consumed_reads: Vec<String>,
     refined_reads: Vec<String>,
     invariant_err: Option<crate::LangError>,
+    /// `mat("name")` calls with no other argument in this eval: (line, the default material made).
+    name_only_mats: Vec<(usize, sculta_core::Material)>,
 }
 
 #[inline]
@@ -1106,7 +1108,45 @@ impl<'a> Parser<'a> {
                 "line {line}: '{name} = {sel}' evaluates to selector keyword '{sel}', not a part; exporting '{fallback}'"
             ));
         }
+        self.warn_name_only_mats();
         Ok(())
+    }
+
+    /// `mat("wood")` reads like a reuse of an earlier "wood", but it makes a new default
+    /// material, and exports then carry two materials called "wood". Say so.
+    fn warn_name_only_mats(&mut self) {
+        let mut warned: Vec<String> = Vec::new();
+        for (line, made) in std::mem::take(&mut self.name_only_mats) {
+            if warned.contains(&made.name) {
+                continue;
+            }
+            let mut owners: Vec<&str> = Vec::new();
+            // The instances of one set share a prototype and come in a row: scan it once.
+            let mut last: (*const PolyMesh, bool) = (std::ptr::null(), false);
+            for node in self.scene.placed_nodes() {
+                if Arc::as_ptr(node.mesh) != last.0 {
+                    let mats = &node.mesh.materials;
+                    let other = |id: u16| mats.get(id as usize).is_some_and(|m| m.name == made.name && *m != made);
+                    last = (Arc::as_ptr(node.mesh), node.mesh.faces.iter().any(|f| other(f.mat_id)));
+                }
+                if last.1 && !owners.contains(&node.name) {
+                    owners.push(node.name);
+                    if owners.len() > 3 {
+                        break;
+                    }
+                }
+            }
+            if !owners.is_empty() {
+                let more = if owners.len() > 3 { ", ..." } else { "" };
+                let name = &made.name;
+                let msg = format!(
+                    "line {line}: mat(\"{name}\") with only a name makes a new default '{name}', not the one on {}{more}; exports keep both under one name: repeat its arguments",
+                    owners[..owners.len().min(3)].join(", ")
+                );
+                warned.push(made.name);
+                self.scene.push_warning(msg);
+            }
+        }
     }
 
     fn map_scene_err(&mut self, ctx: &str, err: sculta_core::SceneError) -> String {
@@ -3527,6 +3567,9 @@ impl<'a> Parser<'a> {
                     ior: ior.clamp(1.0, 3.0),
                     double_sided,
                 };
+                if pos.len() <= 1 && kw.keys().all(|k| matches!(k.as_str(), "name" | "faces" | "tag")) {
+                    self.name_only_mats.push((line, mat.clone()));
+                }
                 mesh.assign_material(mat, tag_filter);
                 Ok(mesh)
             }
@@ -4123,6 +4166,7 @@ pub fn eval_pipe_typed(scene: &mut Scene, src: &str) -> Result<(), crate::LangEr
         consumed_reads: Vec::new(),
         refined_reads: Vec::new(),
         invariant_err: None,
+        name_only_mats: Vec::new(),
     };
     p.run().map_err(|msg| {
         p.invariant_err

@@ -635,6 +635,29 @@ section(flange, 0.0)
     assert.ok(n1.includes("note: scene includes") && n1.includes("consumed helper"), `native missing helper note:\n${n1}`);
     assert.ok(n2.includes("lint[WARN|PART_INTERSECTION]"), `native missing clash:\n${n2}`);
   }
+  const invalidPreview = join(tmp, "invalid-preview.png");
+  const invalidPreviewGlb = join(tmp, "invalid-preview.glb");
+  const renderOptionsRun = spawnSync(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs")], {
+    encoding: "utf-8",
+    input: [
+      ["eval", { code: "base = box(1,1,1)" }],
+      ["eval", { code: "extra = box(2,2,2)", view: "typo", out: [invalidPreviewGlb, invalidPreview] }],
+      ["export", { size: 0x1_0000_0080, path: invalidPreview }],
+      ["inspect", {}],
+    ].map(([name, args], index) => JSON.stringify({
+      jsonrpc: "2.0", id: index + 1, method: "tools/call", params: { name, arguments: args },
+    })).join("\n") + "\n",
+  });
+  assert.equal(renderOptionsRun.status, 0, renderOptionsRun.stderr);
+  const [, badView, badSize, afterBadView] = renderOptionsRun.stdout.trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(badView.result.isError, true);
+  assert.match(badView.result.content[0].text, /must name a preview angle/);
+  assert.equal(badSize.result.isError, true);
+  assert.match(badSize.result.content[0].text, /32-bit integer/);
+  assert.doesNotMatch(afterBadView.result.content[0].text, /extra:/);
+  assert.equal(existsSync(invalidPreviewGlb), false);
+  assert.equal(existsSync(invalidPreview), false);
+
   // Issue #144, #168, #171: tagless rollback, stale render preserved on PNG write error, clamped preview size text
   const mcpRegDir = join(tmp, "mcp-regressions");
   mkdirSync(mcpRegDir, { recursive: true });

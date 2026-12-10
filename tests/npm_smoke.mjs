@@ -300,6 +300,19 @@ section(flange, 0.0)
   }
   assert.equal(badFlagCode, 2, "unknown flag must exit with code 2");
 
+  // An absent option value must not consume the next option.
+  const missingOutPath = spawnSync(process.execPath, [cli, "eval", "--out", "--json"], boxInput);
+  assert.equal(missingOutPath.status, 2, missingOutPath.stderr);
+  assert.match(missingOutPath.stderr, /--out requires output path/);
+  const dashScript = join(tmp, "-part.sculta");
+  writeFileSync(dashScript, boxInput.input);
+  const dashInput = spawnSync(process.execPath, [cli, "eval", "--json", "--", "-part.sculta"], {
+    cwd: tmp,
+    encoding: "utf-8",
+  });
+  assert.equal(dashInput.status, 0, dashInput.stderr);
+  assert.equal(JSON.parse(dashInput.stdout).ok, true);
+
   // An invalid unit is discovered after stdin has been read and the WASM session opened.
   const invalidUnit = spawnSync(process.execPath, [cli, "eval", "--json", "--unit", "invalid", "-"], {
     input: "a = box(1,1,1)\n", encoding: "utf-8",

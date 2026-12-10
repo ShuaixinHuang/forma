@@ -50,7 +50,7 @@ fn print_help() {
          KEY OPTIONS:\n\
            --scene               Export/render/draw ALL named parts together\n\
                                  (default without --scene exports ONLY the last-modified part)\n\
-           --out, -o FILE        Export mesh (.glb, .obj, .stl, .3mf, .step, .blend)\n\
+           --out, -o FILE        Export mesh(es) (.glb, .obj, .stl, .3mf, .step, .blend; repeatable or comma-separated)\n\
            --render PNG          Render studio preview PNG (combine with --scene for full assembly)\n\
            --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n\
            --size PX             Preview PNG size in pixels (default: 512)\n\
@@ -272,7 +272,7 @@ fn main() {
     let mut report_disjoint = false;
     let mut as_json = false;
     let mut export_scene = false;
-    let mut out_path: Option<PathBuf> = None;
+    let mut out_paths: Vec<PathBuf> = Vec::new();
     let mut render_path: Option<PathBuf> = None;
     let mut draw_path: Option<PathBuf> = None;
     let mut render_size: usize = 512;
@@ -316,7 +316,14 @@ fn main() {
                 } else if is_draw_cmd {
                     draw_path = Some(PathBuf::from(&args[i + 1]));
                 } else {
-                    out_path = Some(PathBuf::from(&args[i + 1]));
+                    for part in args[i + 1].split(',') {
+                        let p = part.trim();
+                        if p.is_empty() {
+                            eprintln!("ERR: --out list contains an empty path ('{}')", args[i + 1]);
+                            process::exit(2);
+                        }
+                        out_paths.push(PathBuf::from(p));
+                    }
                 }
                 i += 2;
             }
@@ -527,7 +534,7 @@ fn main() {
     match eval_script_typed(&mut scene, dialect, &src) {
         Ok(obs) => {
             let total_objs = scene.part_names().len() + scene.total_instance_count();
-            let wrote_any = out_path.is_some() || render_path.is_some() || draw_path.is_some();
+            let wrote_any = !out_paths.is_empty() || render_path.is_some() || draw_path.is_some();
             if !export_scene && wrote_any && total_objs > 1 {
                 let last = scene.last_part_name().unwrap_or("last");
                 eprintln!(
@@ -552,7 +559,7 @@ fn main() {
                 }
                 process::exit(1);
             };
-            if let Some(ref out) = out_path {
+            for out in &out_paths {
                 if export_scene {
                     if let Err(e) = scene.export_scene_path(out) {
                         fail_output(format!("scene export failed: {e}"));

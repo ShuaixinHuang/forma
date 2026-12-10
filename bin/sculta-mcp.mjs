@@ -365,6 +365,13 @@ async function preloadLocalAssets(session, code) {
   }
 }
 
+function outputTarget(args) {
+  const part = typeof args.part === "string" ? args.part.trim() : "";
+  const isScene = args.scene === true;
+  if (part && isScene) throw new Error("Choose 'part' or 'scene=true' for export, not both");
+  return { part, isScene };
+}
+
 async function handleToolCall(engine, session, name, args) {
   try {
     if (name === "eval") {
@@ -373,6 +380,7 @@ async function handleToolCall(engine, session, name, args) {
       }
       const outPaths = collectEvalOutPaths(args);
       for (const p of outPaths) assertInsideRoots(p, "output path");
+      const target = outPaths.length ? outputTarget(args) : null;
       const strict = args.strict == null ? true : Boolean(args.strict);
       await preloadLocalAssets(session, args.code);
       const obs = session.eval(args.code, { strict });
@@ -384,8 +392,7 @@ async function handleToolCall(engine, session, name, args) {
       if (outPaths.length === 0) {
         return [false, lines.join("\n"), []];
       }
-      const part = typeof args.part === "string" ? args.part.trim() : "";
-      const isScene = args.scene === true;
+      const { part, isScene } = target;
       const size = Number.isInteger(args.size) && args.size >= 0 ? args.size : 512;
       const view =
         typeof args.view === "string" && args.view.trim().length > 0 ? args.view.trim() : "quad";
@@ -433,8 +440,7 @@ async function handleToolCall(engine, session, name, args) {
     if (name === "export") {
       const paths = collectExportPaths(args);
       for (const p of paths) assertInsideRoots(p, "output path");
-      const part = typeof args.part === "string" ? args.part.trim() : "";
-      const isScene = args.scene === true;
+      const { part, isScene } = outputTarget(args);
       const size = Number.isInteger(args.size) && args.size >= 0 ? args.size : 512;
       const view =
         typeof args.view === "string" && args.view.trim().length > 0 ? args.view.trim() : "quad";

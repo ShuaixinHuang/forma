@@ -2402,6 +2402,16 @@ impl<'a> Parser<'a> {
                     }
                 };
                 let scales: Vec<Vec3> = if let Some(sv) = kw.get("scale").or_else(|| pos.get(3)) {
+                    // With three instances, three numbers read as one (sx, sy, sz) or as one
+                    // uniform scale per instance; refuse to guess unless both readings agree.
+                    if let (3, Val::List(items)) = (n, sv) {
+                        let nums: Vec<f64> = items.iter().filter_map(|v| v.as_num(&ctx).ok()).collect();
+                        if items.len() == 3 && nums.len() == 3 && (nums[0] != nums[1] || nums[1] != nums[2]) {
+                            return Err(format!(
+                                "{ctx}: three scale numbers for 3 instances are ambiguous: write [(s, s, s), ...] for one scale per instance or [(sx, sy, sz)] for one shared scale"
+                            ));
+                        }
+                    }
                     if let Ok(one) = parse_scale_item(sv) {
                         vec![one; n]
                     } else if let Val::List(items) = sv {

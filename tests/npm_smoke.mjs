@@ -761,6 +761,23 @@ section(flange, 0.0)
     "#!/usr/bin/env node\nconst m = process.argv.at(-1).match(/save_as_mainfile\\(filepath=(\".*\")\\)/);\nrequire(\"fs\").writeFileSync(JSON.parse(m[1]), \"BLEND\");\n",
     { mode: 0o755 }
   );
+  const fakeBrokenBlender = join(tmp, "fake-broken-blender.cjs");
+  writeFileSync(fakeBrokenBlender, [
+    "#!/usr/bin/env node",
+    "const flag = process.argv.indexOf('--python-exit-code');",
+    "process.stderr.write('Simulated Blender Python exception\\n');",
+    "process.exitCode = flag < 0 ? 0 : Number(process.argv[flag + 1]);",
+    "",
+  ].join("\n"), { mode: 0o755 });
+  const failedBlend = join(rootDir, "failed.blend");
+  const failedBlendRun = spawnSync(process.execPath, [join(ROOT, "bin", "sculta.mjs"), "eval", "--json", "--out", failedBlend], {
+    input: "p = box(1,1,1)\n",
+    env: { ...process.env, BLENDER_BIN: fakeBrokenBlender },
+    encoding: "utf-8",
+  });
+  assert.equal(failedBlendRun.status, 1, failedBlendRun.stdout);
+  assert.match(JSON.parse(failedBlendRun.stdout).error, /Simulated Blender Python exception/);
+  assert.equal(existsSync(failedBlend), false);
   const blendReqs = [
     { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "eval", arguments: { code: "r = box(1,1,1)" } } },
     { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "export", arguments: { path: rootDir + "/deep/../../newdir/b.blend" } } },

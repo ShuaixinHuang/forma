@@ -127,6 +127,18 @@ section(flange, 0.0)
   s.tx("undo");
   assert.doesNotMatch(s.inspect().text, /unit=mm/);
   s.free();
+  // JavaScript numbers must not wrap or truncate as they cross the WASM u32 boundary.
+  const previewSession = engine.createSession();
+  try {
+    previewSession.eval("part = box(1,1,1)");
+    assert.throws(() => previewSession.exportBytes("png", { size: 0x1_0000_0080 }), /32-bit integer/);
+    assert.throws(() => previewSession.exportScenePngBytes(128.5), /32-bit integer/);
+    assert.throws(() => previewSession.exportViewPngBytes({ size: -1, view: "iso" }), /32-bit integer/);
+    const png = Buffer.from(previewSession.exportScenePngBytes(128));
+    assert.equal(png.readUInt32BE(16), 128);
+  } finally {
+    previewSession.free();
+  }
   console.log("PASS 1/5: JS/WASM ESM API (GLB/STEP/3MF/STL/OBJ/PNG/SVG + stateful tx)");
 
   // 1b. Cloudflare Workers / Edge / Browser compatibility (zero node:* imports + WebAssembly.Module + Response + trap recovery)

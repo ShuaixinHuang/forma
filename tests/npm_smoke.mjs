@@ -708,6 +708,26 @@ section(flange, 0.0)
       regResps[9].result.content[0].text.includes("parts=1"),
     regResps[9].result.content[0].text
   );
+  const conflictPath = join(tmp, "conflicting-target.glb");
+  const selectionRun = spawnSync(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs")], {
+    encoding: "utf-8",
+    input: [
+      ["eval", { code: "base = box(1,1,1)" }],
+      ["eval", { code: "extra = box(2,2,2)", part: "base", scene: true, out: [conflictPath] }],
+      ["export", { part: "base", scene: true, path: conflictPath }],
+      ["inspect", {}],
+    ].map(([name, arguments_], index) => JSON.stringify({
+      jsonrpc: "2.0", id: index + 1, method: "tools/call", params: { name, arguments: arguments_ },
+    })).join("\n") + "\n",
+  });
+  assert.equal(selectionRun.status, 0, selectionRun.stderr);
+  const [, rejectedEval, rejectedExport, afterRejectedEval] = selectionRun.stdout.trim().split("\n").map((line) => JSON.parse(line));
+  for (const rejected of [rejectedEval, rejectedExport]) {
+    assert.equal(rejected.result.isError, true);
+    assert.match(rejected.result.content[0].text, /Choose 'part' or 'scene=true'/);
+  }
+  assert.equal(existsSync(conflictPath), false);
+  assert.doesNotMatch(afterRejectedEval.result.content[0].text, /extra:/);
   console.log("PASS 5/5: MCP stdio server bin/sculta-mcp.mjs (fused eval+out, auto-lint, DAG provenance, inline hints, batch paths[], view, inspect(part+features), delta-first, staleness, --log, native parity, #144/#168/#171)");
 
   // 6. Opt-in --root confinement: refuse writes/loads outside the root (all-or-nothing), follow symlinks (including dangling)

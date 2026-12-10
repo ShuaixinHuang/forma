@@ -365,6 +365,18 @@ async function preloadLocalAssets(session, code) {
   }
 }
 
+/**
+ * Refuse an argument the tool does not declare, so a typo (`stirct`) or an option the tool
+ * does not have (`camera`) is an error instead of being ignored. Same text as native.
+ */
+function unknownArgumentError(tools, name, args) {
+  const valid = tools.find((t) => t.name === name)?.inputSchema.properties;
+  if (!valid || args === null || typeof args !== "object" || Array.isArray(args)) return null;
+  const unknown = Object.keys(args).sort().find((k) => !Object.hasOwn(valid, k));
+  if (unknown === undefined) return null;
+  return `ERR: ${name}: unknown argument '${unknown}' (valid: ${Object.keys(valid).sort().join(", ")})`;
+}
+
 async function handleToolCall(engine, session, name, args) {
   try {
     if (name === "eval") {
@@ -538,7 +550,10 @@ async function runServer() {
       const args = req.params?.arguments ?? {};
       recSeq += 1;
       const t0 = performance.now();
-      const [isError, text, pngs] = await handleToolCall(engine, session, name, args);
+      const argError = unknownArgumentError(tools, name, args);
+      const [isError, text, pngs] = argError
+        ? [true, argError, []]
+        : await handleToolCall(engine, session, name, args);
       if (engine._trapped) {
         engine = await loadSculta(undefined, { fresh: true });
         session = engine.createSession();

@@ -359,6 +359,17 @@ section(flange, 0.0)
   }
   assert.equal(strictFailCode, 3, "strict invariant violation must exit with code 3");
 
+  // Without --scene only the last part is written; --json readers get that in `warnings`, not only on stderr.
+  const lastPartJson = spawnSync(process.execPath, [cli, "eval", "--json", "--out", join(tmp, "last-part.glb"), "-"], {
+    input: "a = box(1,1,1)\nb = box(1,1,1, at=(3,0,0))\n", encoding: "utf-8",
+  });
+  assert.equal(lastPartJson.status, 0, lastPartJson.stderr);
+  assert.ok(JSON.parse(lastPartJson.stdout).warnings.some((w) => w.includes("only the last part")), lastPartJson.stdout);
+  const sceneJson = spawnSync(process.execPath, [cli, "eval", "--json", "--scene", "--out", join(tmp, "scene.glb"), "-"], {
+    input: "a = box(1,1,1)\nb = box(1,1,1, at=(3,0,0))\n", encoding: "utf-8",
+  });
+  assert.deepEqual(JSON.parse(sceneJson.stdout).warnings, [], sceneJson.stdout);
+
   const strictJson = spawnSync(process.execPath, [cli, "eval", "--strict", "--json", "-"], {
     input: "a = torus(0.5, 1)\n", encoding: "utf-8",
   });

@@ -720,9 +720,25 @@ impl LintReport {
 }
 
 /// Evaluate per-part deterministic craftsmanship checks (zero ML weights, <1 ms).
+///
+/// Every shell counts as a body here; `Scene::lint` also leaves out sealed cavities, which
+/// needs the mesh.
 pub fn lint_part_invariants(
     name: &str,
     inv: &MeshInvariants,
+    total_parts: usize,
+    opts: LintOptions,
+    out: &mut Vec<LintFinding>,
+) {
+    lint_part(name, inv, 0, total_parts, opts, out);
+}
+
+/// [`lint_part_invariants`], where `sealed_cavities` of `inv.components` are the inner boundary
+/// of a void sealed inside the part's own material and so are not floating shells.
+pub(crate) fn lint_part(
+    name: &str,
+    inv: &MeshInvariants,
+    sealed_cavities: usize,
     total_parts: usize,
     opts: LintOptions,
     out: &mut Vec<LintFinding>,
@@ -744,14 +760,14 @@ pub fn lint_part_invariants(
         return;
     }
     let is_pure_text = inv.faces > 0 && inv.tags.get("text").copied() == Some(inv.faces);
-    if inv.components > 1 && !is_pure_text {
+    let bodies = inv.components.saturating_sub(sealed_cavities);
+    if bodies > 1 && !is_pure_text {
         out.push(LintFinding {
             severity: LintSeverity::Warn,
             code: "FLOATING_SHELL".into(),
             part: name.into(),
             message: format!(
-                "{} disconnected shells in one part (overlap/union or split into named parts)",
-                inv.components
+                "{bodies} disconnected shells in one part (overlap/union or split into named parts)"
             ),
         });
     }

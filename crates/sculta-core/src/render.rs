@@ -804,6 +804,30 @@ mod look_at_camera_tests {
     }
 
     #[test]
+    fn vertex_colors_blend_across_a_face() {
+        // Blue corners at the bottom, red at the top: the front face is a gradient, not
+        // one colour averaged from its four corners.
+        let mut mesh = make_box(1.0, 1.0, 1.0, 0);
+        for fi in 0..mesh.faces.len() {
+            let colors = mesh.faces[fi].verts.iter()
+                .map(|&v| if mesh.verts[v].z > 0.0 { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 0.0, 1.0, 1.0] })
+                .collect();
+            mesh.faces[fi].colors = colors;
+        }
+        render_view_png_bytes(&mesh, 256, "front").unwrap();
+        RENDER_POOL.with(|pool| {
+            let fb = pool.borrow();
+            let rows: Vec<usize> = (0..fb.h).filter(|&y| fb.zbuf[y * fb.w + fb.w / 2] < 2.0).collect();
+            let rgb = |y: usize| {
+                let i = (y * fb.w + fb.w / 2) * 3;
+                [fb.rgb[i], fb.rgb[i + 1], fb.rgb[i + 2]]
+            };
+            let (top, bottom) = (rgb(rows[4]), rgb(rows[rows.len() - 5]));
+            assert!(top[0] > bottom[0] + 60 && bottom[2] > top[2] + 60, "top {top:?} bottom {bottom:?}");
+        });
+    }
+
+    #[test]
     fn iso_places_the_positive_x_marker_on_the_right() {
         // Looking from (+X, -Y, +Z), +X projects to the right.
         // Render unlike boxes so a horizontal reflection changes the result.
@@ -937,7 +961,8 @@ fn render_framebuffer(
         face_n: Vec3,
         corner_n: [Vec3; 3],
         is_smooth: bool,
-        base: [f32; 3],
+        /// Base colour at each corner, so vertex colours blend across the triangle.
+        base: [[f32; 3]; 3],
         emissive: [f32; 3],
         alpha: f32,
         double_sided: bool,
@@ -956,7 +981,7 @@ fn render_framebuffer(
     for (fi, f) in mesh.faces.iter().enumerate() {
         let n = mesh.face_normal(fi);
         face_normals.push(n);
-        let (mut base_rgb, emissive_rgb, mut alpha, double_sided) =
+        let (base_rgb, emissive_rgb, mut alpha, double_sided) =
             if let Some(mat) = mesh.materials.get(f.mat_id as usize) {
                 let raw_a = mat.color[3].clamp(0.0, 1.0);
                 let trans = mat.transmission.clamp(0.0, 1.0);
@@ -976,22 +1001,21 @@ fn render_framebuffer(
             } else {
                 ([0.66, 0.75, 0.86], [0.0, 0.0, 0.0], 1.0, false)
             };
-        if !f.colors.is_empty() && f.colors.len() == f.verts.len() {
+        let has_mat = mesh.materials.get(f.mat_id as usize).is_some();
+        let has_colors = !f.colors.is_empty() && f.colors.len() == f.verts.len();
+        if has_colors {
             let inv_n = 1.0 / (f.colors.len() as f32);
-            let mut avg = [0.0f32; 4];
-            for c in &f.colors {
-                for k in 0..4 {
-                    avg[k] += c[k].clamp(0.0, 1.0) * inv_n;
-                }
-            }
-            if mesh.materials.get(f.mat_id as usize).is_some() {
-                base_rgb = [base_rgb[0] * avg[0], base_rgb[1] * avg[1], base_rgb[2] * avg[2]];
-                alpha = (alpha * avg[3]).clamp(0.0, 1.0);
-            } else {
-                base_rgb = [avg[0], avg[1], avg[2]];
-                alpha = avg[3].clamp(0.0, 1.0);
-            }
+            let avg_a = f.colors.iter().map(|c| c[3].clamp(0.0, 1.0) * inv_n).sum::<f32>();
+            alpha = if has_mat { (alpha * avg_a).clamp(0.0, 1.0) } else { avg_a };
         }
+        // Vertex colours tint the material at each corner (or replace the default colour).
+        let corner_rgb = |ci: usize| {
+            if !has_colors {
+                return base_rgb;
+            }
+            let c = f.colors[ci].map(|v| v.clamp(0.0, 1.0));
+            if has_mat { [base_rgb[0] * c[0], base_rgb[1] * c[1], base_rgb[2] * c[2]] } else { [c[0], c[1], c[2]] }
+        };
         let is_trans = alpha < 0.995;
         face_translucent.push(is_trans);
         let nv_f = f.verts.len();
@@ -1022,7 +1046,7 @@ fn render_framebuffer(
                     face_n: n,
                     corner_n: [n0, n1, n2],
                     is_smooth,
-                    base: base_rgb,
+                    base: [corner_rgb(ca), corner_rgb(cb), corner_rgb(cc)],
                     emissive: emissive_rgb,
                     alpha,
                     double_sided,
@@ -1035,7 +1059,11 @@ fn render_framebuffer(
                     face_n: n,
                     corner_n: [n, n, n],
                     is_smooth: false,
-                    base: base_rgb,
+                    base: if has_colors {
+                        tri.map(|v| corner_rgb(f.verts.iter().position(|&fv| fv == v).unwrap_or(0)))
+                    } else {
+                        [base_rgb; 3]
+                    },
                     emissive: emissive_rgb,
                     alpha,
                     double_sided,
@@ -1140,25 +1168,25 @@ fn render_framebuffer(
                 }
                 let flip = if back_facing { -1.0 } else { 1.0 };
                 if t.is_smooth {
-                    let shade = |nv: Vec3| -> [f32; 3] {
+                    let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
                         let nv = nv * flip;
                         let ndotk = nv.dot(key_dir).max(0.0);
                         let ndotf = nv.dot(fill_dir).max(0.0);
                         let hemi = 0.5 + 0.5 * nv.z;
                         let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
                         [
-                            ((t.base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
-                            ((t.base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
-                            ((t.base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
+                            ((base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
+                            ((base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
+                            ((base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
                         ]
                     };
                     fb.raster_tri_gouraud(
                         p0,
                         p1,
                         p2,
-                        shade(t.corner_n[0]),
-                        shade(t.corner_n[1]),
-                        shade(t.corner_n[2]),
+                        shade(t.corner_n[0], t.base[0]),
+                        shade(t.corner_n[1], t.base[1]),
+                        shade(t.corner_n[2], t.base[2]),
                         *vp,
                     );
                 } else {
@@ -1167,12 +1195,19 @@ fn render_framebuffer(
                     let ndotf = n.dot(fill_dir).max(0.0);
                     let hemi = 0.5 + 0.5 * n.z;
                     let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
-                    let col = [
-                        ((t.base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0) as u8,
-                        ((t.base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0) as u8,
-                        ((t.base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0) as u8,
-                    ];
-                    fb.raster_tri(p0, p1, p2, col, *vp);
+                    let col = |base: [f32; 3]| {
+                        [
+                            ((base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
+                            ((base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
+                            ((base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
+                        ]
+                    };
+                    if t.base[0] == t.base[1] && t.base[1] == t.base[2] {
+                        fb.raster_tri(p0, p1, p2, col(t.base[0]).map(|c| c as u8), *vp);
+                    } else {
+                        let [c0, c1, c2] = t.base.map(col);
+                        fb.raster_tri_gouraud(p0, p1, p2, c0, c1, c2, *vp);
+                    }
                 }
             }
 
@@ -1195,24 +1230,20 @@ fn render_framebuffer(
                     let p0 = proj_verts[t.verts[0]];
                     let p1 = proj_verts[t.verts[1]];
                     let p2 = proj_verts[t.verts[2]];
-                    let shade = |nv: Vec3| -> [f32; 3] {
+                    let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
                         let nv = nv * flip;
                         let ndotk = nv.dot(key_dir).max(0.0);
                         let ndotf = nv.dot(fill_dir).max(0.0);
                         let hemi = 0.5 + 0.5 * nv.z;
                         let lum = (0.28 + 0.16 * hemi + 0.48 * ndotk + 0.18 * ndotf) as f32;
                         [
-                            ((t.base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
-                            ((t.base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
-                            ((t.base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
+                            ((base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
+                            ((base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
+                            ((base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
                         ]
                     };
-                    let (c0, c1, c2) = if t.is_smooth {
-                        (shade(t.corner_n[0]), shade(t.corner_n[1]), shade(t.corner_n[2]))
-                    } else {
-                        let c = shade(t.face_n);
-                        (c, c, c)
-                    };
+                    let n = if t.is_smooth { t.corner_n } else { [t.face_n; 3] };
+                    let (c0, c1, c2) = (shade(n[0], t.base[0]), shade(n[1], t.base[1]), shade(n[2], t.base[2]));
                     fb.raster_tri_blend(p0, p1, p2, c0, c1, c2, t.alpha, *vp);
                 }
             }

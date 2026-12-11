@@ -583,6 +583,27 @@ fn test_glb_round_trip_keeps_base_colour_and_emissive_images() {
 }
 
 #[test]
+fn scene_preserves_distinct_texture_samplers() {
+    let a = Arc::new(textured_box());
+    let mut b = (*a).clone();
+    b.materials[0].base_color_tex.as_mut().expect("albedo").sampler = [9729, 9729, 10497, 10497];
+    let b = Arc::new(b);
+    let glb = write_scene_glb_bytes(&[("a", &a, [0.0; 3]), ("b", &b, [3.0, 0.0, 0.0])], true)
+        .expect("export differently sampled boxes");
+    let (doc, _) = parse_glb(&glb);
+    assert_eq!(doc["images"].as_array().expect("images").len(), 2);
+    let filters: Vec<_> = doc["nodes"].as_array().expect("nodes").iter().map(|node| {
+        let mesh = node["mesh"].as_u64().expect("mesh") as usize;
+        let mat = doc["meshes"][mesh]["primitives"][0]["material"].as_u64().expect("material") as usize;
+        let tex = doc["materials"][mat]["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+            .as_u64().expect("base texture") as usize;
+        let sampler = doc["textures"][tex]["sampler"].as_u64().expect("sampler") as usize;
+        doc["samplers"][sampler]["magFilter"].as_u64().expect("filter")
+    }).collect();
+    assert_eq!(filters, [9728, 9729]);
+}
+
+#[test]
 fn test_glb_images_only_written_where_they_can_be_sampled() {
     // Faces without UVs: the primitive has no TEXCOORD_0, so its material must not reference an
     // image (the Khronos validator rejects that) and no image is written at all.

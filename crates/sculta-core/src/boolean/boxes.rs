@@ -2,7 +2,44 @@
 //! operand partition space into at most 27 bounded cells. Classify their shared
 //! faces directly so welding triangle fragments cannot erase a thin overlap.
 
-use super::{split_touching_solids, Aabb, BoolOp, PolyMesh, SurfaceRef, Vec3};
+use super::{split_touching_solids, Aabb, BoolOp, Face, PolyMesh, SurfaceRef, Vec3};
+
+fn vertex(mesh: &mut PolyMesh, p: Vec3) -> usize {
+    mesh.verts
+        .iter()
+        .position(|&q| q == p)
+        .unwrap_or_else(|| mesh.add_vert(p))
+}
+
+// A plane outside the other operand is never cut. Retain its original face
+// and insert only the edge points needed to match adjoining split faces.
+fn keep_face(out: &mut PolyMesh, source: &Face, verts: &[Vec3]) {
+    let mut face = source.clone();
+    face.verts.clear();
+    for i in 0..4 {
+        let p = verts[source.verts[i]];
+        let q = verts[source.verts[(i + 1) % 4]];
+        face.verts.push(vertex(out, p));
+        let (lo, hi) = (p.min(q), p.max(q));
+        let mut cuts = Vec::new();
+        for (id, &r) in out.verts.iter().enumerate() {
+            if r != p && r != q && r.min(lo) == lo && r.max(hi) == hi {
+                cuts.push(id);
+            }
+        }
+        cuts.sort_unstable_by(|&a, &b| {
+            (out.verts[a] - p)
+                .len_sq()
+                .total_cmp(&(out.verts[b] - p).len_sq())
+        });
+        face.verts.extend(cuts);
+    }
+    if face.verts.len() != 4 {
+        face.uvs.clear();
+        face.colors.clear();
+    }
+    out.faces.push(face);
+}
 
 /// Map each (axis, min/max) side to its source face. Require eight distinct
 /// corners and six outward rectangular quads, not just matching bounds.
@@ -102,7 +139,8 @@ pub(super) fn combine(
         return Some(out);
     }
     let source = std::mem::take(&mut out.faces);
-    out.verts.clear();
+    let verts = std::mem::take(&mut out.verts);
+    let mut uncut = Vec::new();
     let filled = |in_a, in_b| match op {
         BoolOp::Union => in_a || in_b,
         BoolOp::Difference => in_a && !in_b,
@@ -114,6 +152,18 @@ pub(super) fn combine(
         let v = (axis + 2) % 3;
         for (i, &p) in planes[axis].iter().enumerate() {
             if i > 0 && p == planes[axis][i - 1] {
+                continue;
+            }
+            if p < bl[axis] || p > bh[axis] {
+                if op != BoolOp::Intersect {
+                    uncut.push(faces[0][axis][(p == ah[axis]) as usize]);
+                }
+                continue;
+            }
+            if p < al[axis] || p > ah[axis] {
+                if op == BoolOp::Union {
+                    uncut.push(a.faces.len() + faces[1][axis][(p == bh[axis]) as usize]);
+                }
                 continue;
             }
             for x in planes[u].windows(2).filter(|x| x[0] < x[1]) {
@@ -147,13 +197,7 @@ pub(super) fn combine(
                         xyz[axis] = p;
                         xyz[u] = x[s];
                         xyz[v] = y[t];
-                        let point = Vec3::from_array(xyz);
-                        let id = out
-                            .verts
-                            .iter()
-                            .position(|&q| q == point)
-                            .unwrap_or_else(|| out.add_vert(point));
-                        face.verts.push(id);
+                        face.verts.push(vertex(&mut out, Vec3::from_array(xyz)));
                     }
                     if !positive {
                         face.verts.reverse();
@@ -162,6 +206,9 @@ pub(super) fn combine(
                 }
             }
         }
+    }
+    for index in uncut {
+        keep_face(&mut out, &source[index], &verts);
     }
     split_touching_solids(&mut out);
     Some(out)

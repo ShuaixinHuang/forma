@@ -20,6 +20,8 @@
 //! 8. Deterministic perturbation retry (2 nudged `(shift, scale)` attempts) on grazing curved seams,
 //!    un-normalizing the final mesh back to world coordinates.
 
+mod boxes;
+
 use crate::analytic::SurfaceRef;
 use crate::bvh4::Bvh4;
 use crate::math::{Aabb, Vec3};
@@ -5361,6 +5363,10 @@ fn boolean_op_unchecked_core(
         ));
     }
 
+    if let Some(result) = boxes::combine(a_op.as_ref(), b, [bb_a, bb_b], op, b_name, op_id) {
+        return Ok((result, Provenance::default(), None));
+    }
+
     // The kernel's weld/coplanarity tolerances are absolute in normalized space, so they must
     // be small against the smallest operand feature, not against the combined extent: a 2 mm
     // cutter in a 10 m part normalized to the part would fall below them and be dropped whole.
@@ -6076,6 +6082,11 @@ fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64, distinct_solids: bool) -> bool 
     if line_dir.len_sq() < 1e-6 {
         // Parallel or nearly parallel planes: only count as overlapping if genuinely coplanar
         // and their 2D projections share positive area.
+        // The broad phase pads bounds. A real gap between the unpadded
+        // triangles rules out contact even when it is below plane_eps.
+        if !a.aabb.overlaps(&b.aabb, 0.0) {
+            return false;
+        }
         if da.iter().any(|d| d.abs() > plane_eps) || db.iter().any(|d| d.abs() > plane_eps) {
             return false;
         }

@@ -1,0 +1,168 @@
+//! Boolean operations on two axis-aligned boxes. The six face planes of each
+//! operand partition space into at most 27 bounded cells. Classify their shared
+//! faces directly so welding triangle fragments cannot erase a thin overlap.
+
+use super::{split_touching_solids, Aabb, BoolOp, PolyMesh, SurfaceRef, Vec3};
+
+/// Map each (axis, min/max) side to its source face. Require eight distinct
+/// corners and six outward rectangular quads, not just matching bounds.
+fn sides(mesh: &PolyMesh, bounds: Aabb) -> Option<[[usize; 2]; 3]> {
+    if mesh.verts.len() != 8 || mesh.faces.len() != 6 {
+        return None;
+    }
+    let lo = bounds.min.to_array();
+    let hi = bounds.max.to_array();
+    // The three bits of a corner say which coordinates lie on the high
+    // planes. A box edge changes one bit, a face diagonal changes two.
+    let mut corners = [0usize; 8];
+    let mut seen = 0u8;
+    for (i, p) in mesh.verts.iter().enumerate() {
+        for (axis, x) in p.to_array().into_iter().enumerate() {
+            if x == hi[axis] {
+                corners[i] |= 1 << axis;
+            } else if x != lo[axis] {
+                return None;
+            }
+        }
+        seen |= 1 << corners[i];
+    }
+    if seen != u8::MAX {
+        return None;
+    }
+
+    let mut faces = [[usize::MAX; 2]; 3];
+    for (fi, face) in mesh.faces.iter().enumerate() {
+        let &[a, b, c, d] = face.verts.as_slice() else {
+            return None;
+        };
+        let (a, b, c, d) = (
+            *corners.get(a)?,
+            *corners.get(b)?,
+            *corners.get(c)?,
+            *corners.get(d)?,
+        );
+        let (u, v) = (a ^ b, a ^ d);
+        if !u.is_power_of_two() || !v.is_power_of_two() || u == v || c != (a ^ u ^ v) {
+            return None;
+        }
+        // The unused bit is the face normal axis. Swapping the two axes
+        // or reversing either edge reverses the winding.
+        let axis = (7 ^ u ^ v).trailing_zeros() as usize;
+        let side = (a >> axis) & 1;
+        let positive = (u == 1 << ((axis + 1) % 3)) ^ (a & u != 0) ^ (a & v != 0);
+        if positive != (side == 1) || faces[axis][side] != usize::MAX {
+            return None;
+        }
+        faces[axis][side] = fi;
+    }
+    Some(faces)
+}
+
+pub(super) fn combine(
+    a: &PolyMesh,
+    b: &PolyMesh,
+    bounds: [Aabb; 2],
+    op: BoolOp,
+    b_name: Option<&str>,
+    op_id: u32,
+) -> Option<PolyMesh> {
+    let faces = [sides(a, bounds[0])?, sides(b, bounds[1])?];
+    let [al, bl] = bounds.map(|bb| bb.min.to_array());
+    let [ah, bh] = bounds.map(|bb| bb.max.to_array());
+    let mut planes = [[0.0; 4]; 3];
+    for k in 0..3 {
+        planes[k] = [al[k], ah[k], bl[k], bh[k]];
+        planes[k].sort_unstable_by(f64::total_cmp);
+        // Leave round-off ambiguities to the general kernel. Two mathematically
+        // coincident planes can be a few ulps apart after a translation.
+        let eps = 16.0 * f64::EPSILON * (planes[k][3] - planes[k][0]);
+        if planes[k]
+            .windows(2)
+            .any(|w| w[0] != w[1] && w[1] - w[0] <= eps)
+        {
+            return None;
+        }
+    }
+
+    // Reuse the normal palette, surface and render metadata remapping.
+    let mut out = a.clone();
+    out.append_mesh(b);
+    let tag = b_name.map(|name| format!("bool:{name}"));
+    for (face, original) in out.faces[a.faces.len()..].iter_mut().zip(&b.faces) {
+        face.op_id = op_id;
+        face.lineage = original.lineage;
+        if let Some(t) = &tag {
+            face.add_tag(t.as_str());
+        }
+        if op == BoolOp::Difference {
+            face.surface = face.surface.map(SurfaceRef::flipped);
+        }
+    }
+    if op == BoolOp::Union && !bounds[0].overlaps(&bounds[1], 0.0) {
+        return Some(out);
+    }
+    let source = std::mem::take(&mut out.faces);
+    out.verts.clear();
+    let filled = |in_a, in_b| match op {
+        BoolOp::Union => in_a || in_b,
+        BoolOp::Difference => in_a && !in_b,
+        BoolOp::Intersect => in_a && in_b,
+    };
+
+    for axis in 0..3 {
+        let u = (axis + 1) % 3;
+        let v = (axis + 2) % 3;
+        for (i, &p) in planes[axis].iter().enumerate() {
+            if i > 0 && p == planes[axis][i - 1] {
+                continue;
+            }
+            for x in planes[u].windows(2).filter(|x| x[0] < x[1]) {
+                for y in planes[v].windows(2).filter(|y| y[0] < y[1]) {
+                    // Compare endpoints instead of sampling a midpoint, which
+                    // can round onto a boundary for very narrow intervals.
+                    let adjacent = |lo: [f64; 3], hi: [f64; 3]| {
+                        let spans =
+                            lo[u] <= x[0] && x[1] <= hi[u] && lo[v] <= y[0] && y[1] <= hi[v];
+                        (
+                            spans && lo[axis] < p && p <= hi[axis],
+                            spans && lo[axis] <= p && p < hi[axis],
+                        )
+                    };
+                    let (a0, a1) = adjacent(al, ah);
+                    let (b0, b1) = adjacent(bl, bh);
+                    let positive = filled(a0, b0);
+                    if positive == filled(a1, b1) {
+                        continue;
+                    }
+                    let mut face = if a0 != a1 {
+                        source[faces[0][axis][a0 as usize]].clone()
+                    } else {
+                        source[a.faces.len() + faces[1][axis][b0 as usize]].clone()
+                    };
+                    face.verts.clear();
+                    face.uvs.clear();
+                    face.colors.clear();
+                    for (s, t) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+                        let mut xyz = [0.0; 3];
+                        xyz[axis] = p;
+                        xyz[u] = x[s];
+                        xyz[v] = y[t];
+                        let point = Vec3::from_array(xyz);
+                        let id = out
+                            .verts
+                            .iter()
+                            .position(|&q| q == point)
+                            .unwrap_or_else(|| out.add_vert(point));
+                        face.verts.push(id);
+                    }
+                    if !positive {
+                        face.verts.reverse();
+                    }
+                    out.faces.push(face);
+                }
+            }
+        }
+    }
+    split_touching_solids(&mut out);
+    Some(out)
+}

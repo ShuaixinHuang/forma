@@ -132,7 +132,7 @@ struct SceneSnapshot {
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
-    last_modified: Option<String>,
+    part_order: Vec<String>,
     op_counter: u32,
     unit: Unit,
     export_settings: ExportSettings,
@@ -172,7 +172,8 @@ pub struct Scene {
     instances: BTreeMap<String, Vec<SceneInstance>>,
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
-    last_modified: Option<String>,
+    /// Live part names in assignment order, newest last.
+    part_order: Vec<String>,
     history: Box<SceneHistory>,
     op_counter: u32,
     revision: u64,
@@ -219,7 +220,7 @@ impl Scene {
             instances: BTreeMap::new(),
             scalars: BTreeMap::new(),
             consumed_operands: BTreeSet::new(),
-            last_modified: None,
+            part_order: Vec::new(),
             history: Box::new(SceneHistory::default()),
             op_counter: 0,
             revision: 0,
@@ -782,9 +783,9 @@ impl Scene {
             out.set_part(name, mesh)
                 .expect("face budget and strict manifold checks are disabled");
         }
-        if self.last_part_name().is_some() {
-            out.last_modified.clone_from(&self.last_modified);
-        }
+        // Keep converted instances as fallbacks behind the original named parts.
+        out.part_order.retain(|name| !self.parts.contains_key(name));
+        out.part_order.extend_from_slice(&self.part_order);
         out.strict_manifold = self.strict_manifold;
         out.max_faces_per_part = self.max_faces_per_part;
         out
@@ -918,7 +919,7 @@ impl Scene {
             instances: self.instances.clone(),
             scalars: self.scalars.clone(),
             consumed_operands: self.consumed_operands.clone(),
-            last_modified: self.last_modified.clone(),
+            part_order: self.part_order.clone(),
             op_counter: self.op_counter,
             unit: self.unit,
             export_settings: self.export_settings,
@@ -932,7 +933,7 @@ impl Scene {
         self.instances = snap.instances;
         self.scalars = snap.scalars;
         self.consumed_operands = snap.consumed_operands;
-        self.last_modified = snap.last_modified;
+        self.part_order = snap.part_order;
         self.op_counter = snap.op_counter;
         self.unit = snap.unit;
         self.export_settings = snap.export_settings;
@@ -974,6 +975,9 @@ impl Scene {
         // Push the pre-eval snapshot onto undo_stack unless the script already shrank undo_stack
         // (e.g. standalone `eval("undo()")`), in which case preserve the user's explicit undo.
         if self.history.undo_stack.len() >= tx.history.undo_stack.len() {
+            // A scripted rollback may already have pushed one or more frames.
+            // Commit the whole eval as one edit, even when history was at capacity.
+            self.history.undo_stack = tx.history.undo_stack;
             self.history.undo_stack.push(tx.pre_snapshot);
             if self.history.undo_stack.len() > 64 {
                 self.history.undo_stack.remove(0);
@@ -1252,7 +1256,10 @@ impl Scene {
             };
             ((si_ok, manifold_ok), (ov, None))
         };
-        self.last_modified = Some(name.clone());
+        if self.parts.contains_key(&name) {
+            self.part_order.retain(|part| part != &name);
+        }
+        self.part_order.push(name.clone());
         self.scalars.remove(&name);
         self.consumed_operands.remove(&name);
         let entry = Arc::new(CachedPart::new(
@@ -1295,9 +1302,7 @@ impl Scene {
     }
 
     pub fn last_part_name(&self) -> Option<&str> {
-        self.last_modified
-            .as_deref()
-            .filter(|n| self.parts.contains_key(*n))
+        self.part_order.last().map(String::as_str)
     }
 
     pub fn remove_part(&mut self, name: &str) -> Result<(), SceneError> {
@@ -1306,8 +1311,8 @@ impl Scene {
         self.part_groups.remove(name);
         self.consumed_operands.remove(name);
         if removed_part || removed_inst {
-            if self.last_modified.as_deref() == Some(name) {
-                self.last_modified = self.parts.keys().next_back().cloned();
+            if removed_part {
+                self.part_order.retain(|part| part != name);
             }
             self.revision += 1;
             Ok(())
@@ -1670,6 +1675,7 @@ impl Scene {
         let inv = self.set_part_certified(target, res, Some(certs))?;
         if !keep_other && target != other {
             self.parts.remove(other);
+            self.part_order.retain(|name| name != other);
         }
         Ok(inv)
     }

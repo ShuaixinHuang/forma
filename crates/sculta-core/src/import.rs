@@ -2,11 +2,12 @@
 //! Designed for fast, deterministic headless server item processing & CAD round-tripping.
 
 use crate::math::{Aabb, Vec3};
-use crate::mesh::{Material, PolyMesh};
+use crate::mesh::{Material, PolyMesh, Texture};
 use serde_json::Value;
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IMPORT_FACES: usize = 200_000;
@@ -504,6 +505,68 @@ fn read_texcoord0(
     ))
 }
 
+/// An image's media type and encoded bytes.
+type ImageBytes = (&'static str, Arc<[u8]>);
+
+/// The glTF images read so far (media type and bytes, or None when one cannot be kept), and
+/// how many more image bytes may be copied: never more than the binary chunk holds, however
+/// many images point at the same bytes.
+struct ImageCache {
+    images: HashMap<usize, Option<ImageBytes>>,
+    budget: usize,
+}
+
+/// The image a glTF `textureInfo` points at, kept as its PNG or JPEG bytes with its sampler.
+/// Dropped (None) when it samples another UV set than `TEXCOORD_0`, lives outside the GLB
+/// binary chunk, or is not PNG or JPEG. `images` keeps one shared copy per glTF image.
+fn read_texture(
+    info: Option<&Value>,
+    gltf: &Value,
+    buffer_views: &[Value],
+    bin: &[u8],
+    cache: &mut ImageCache,
+) -> Option<Texture> {
+    let info = info?;
+    if info.get("texCoord").and_then(Value::as_u64).unwrap_or(0) != 0 {
+        return None;
+    }
+    let tex = gltf.get("textures")?.get(usize::try_from(info.get("index")?.as_u64()?).ok()?)?;
+    let src = usize::try_from(tex.get("source")?.as_u64()?).ok()?;
+    let img = gltf.get("images")?.get(src)?;
+    let budget = &mut cache.budget;
+    let (mime, data) = cache
+        .images
+        .entry(src)
+        .or_insert_with(|| {
+            let bv = buffer_views.get(usize::try_from(img.get("bufferView")?.as_u64()?).ok()?)?;
+            let off = usize::try_from(bv.get("byteOffset").and_then(Value::as_u64).unwrap_or(0)).ok()?;
+            let len = usize::try_from(bv.get("byteLength")?.as_u64()?).ok()?;
+            let bytes = bin.get(off..off.checked_add(len)?)?;
+            // glTF 2.0 "Images": the first bytes identify the format.
+            let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                "image/png"
+            } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                "image/jpeg"
+            } else {
+                return None;
+            };
+            *budget = budget.checked_sub(bytes.len())?;
+            Some((mime, Arc::from(bytes)))
+        })
+        .clone()?;
+    let sampler = tex
+        .get("sampler")
+        .and_then(Value::as_u64)
+        .and_then(|i| gltf.get("samplers")?.get(usize::try_from(i).ok()?))
+        .map(|s| {
+            ["magFilter", "minFilter", "wrapS", "wrapT"]
+                .map(|k| s.get(k).and_then(Value::as_u64).and_then(|v| u16::try_from(v).ok()).unwrap_or(0))
+        })
+        .unwrap_or([0; 4]);
+    let name = img.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+    Some(Texture { name, mime, data, sampler })
+}
+
 fn read_glb_geometry(
     bytes: &[u8],
     yup_override: Option<bool>,
@@ -669,6 +732,7 @@ fn read_glb_geometry(
     let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
     let mut weld_quant: Option<f64> = None;
     let mut mat_map: HashMap<usize, u16> = HashMap::new();
+    let mut images = ImageCache { images: HashMap::new(), budget: bin.len() };
 
     let mut parts = Vec::new();
     let mut names = HashSet::new();
@@ -899,6 +963,9 @@ fn read_glb_geometry(
                     if out.materials.is_empty() {
                         out.materials.push(Material::default());
                     }
+                    let base_color_tex =
+                        read_texture(pbr.and_then(|p| p.get("baseColorTexture")), &gltf, buffer_views, bin, &mut images);
+                    let emissive_tex = read_texture(mval.get("emissiveTexture"), &gltf, buffer_views, bin, &mut images);
                     let slot = out.materials.len() as u16;
                     out.materials.push(Material {
                         name,
@@ -910,6 +977,8 @@ fn read_glb_geometry(
                         transmission,
                         ior,
                         double_sided,
+                        base_color_tex,
+                        emissive_tex,
                     });
                     mat_map.insert(mi, slot);
                     Some(slot)

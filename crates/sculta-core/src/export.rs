@@ -3,7 +3,7 @@
 
 use crate::analytic::ortho_ref_dir;
 use crate::math::Vec3;
-use crate::mesh::{Material, PolyMesh, TangentMode};
+use crate::mesh::{Material, PolyMesh, TangentMode, Texture};
 use crate::units::Unit;
 use std::collections::BTreeSet;
 use std::f64::consts::PI;
@@ -115,6 +115,91 @@ fn build_gltf_material(
         obj["extensions"] = serde_json::Value::Object(mat_exts);
     }
     obj
+}
+
+/// The glTF `images`, `samplers` and `textures` of one GLB. Each distinct image is written once,
+/// as its stored PNG or JPEG bytes.
+#[derive(Default)]
+struct GlbTextures<'a> {
+    images: Vec<&'a Texture>,
+    samplers: Vec<[u16; 4]>,
+    /// (image, sampler) of each glTF texture; no sampler when none was set.
+    textures: Vec<(usize, Option<usize>)>,
+}
+
+impl<'a> GlbTextures<'a> {
+    /// Point `obj` (a glTF material) at the material's images. A primitive without `TEXCOORD_0`
+    /// has nothing to sample them with, so it gets the material without them.
+    fn attach(&mut self, obj: &mut serde_json::Value, mat: &'a Material, has_uvs: bool) {
+        if !has_uvs {
+            return;
+        }
+        if let Some(t) = &mat.base_color_tex {
+            obj["pbrMetallicRoughness"]["baseColorTexture"] = serde_json::json!({ "index": self.index(t) });
+        }
+        if let Some(t) = &mat.emissive_tex {
+            obj["emissiveTexture"] = serde_json::json!({ "index": self.index(t) });
+        }
+    }
+
+    fn index(&mut self, t: &'a Texture) -> usize {
+        fn find_or_push<T: PartialEq>(list: &mut Vec<T>, item: T) -> usize {
+            list.iter().position(|e| *e == item).unwrap_or_else(|| {
+                list.push(item);
+                list.len() - 1
+            })
+        }
+        let image = match self.images.iter().position(|e| e.mime == t.mime && e.data == t.data) {
+            Some(i) => i,
+            None => {
+                self.images.push(t);
+                self.images.len() - 1
+            }
+        };
+        let sampler = (t.sampler != [0; 4]).then(|| find_or_push(&mut self.samplers, t.sampler));
+        find_or_push(&mut self.textures, (image, sampler))
+    }
+
+    /// Append the image bytes to `bin` (bufferViews numbered from `first_bv`) and return those
+    /// bufferViews with the `images`, `samplers` and `textures` arrays.
+    fn write(&self, bin: &mut Vec<u8>, first_bv: usize) -> [serde_json::Value; 4] {
+        let mut views = Vec::with_capacity(self.images.len());
+        let mut images = Vec::with_capacity(self.images.len());
+        for (i, t) in self.images.iter().enumerate() {
+            while bin.len() % 4 != 0 {
+                bin.push(0);
+            }
+            views.push(serde_json::json!({ "buffer": 0, "byteOffset": bin.len(), "byteLength": t.data.len() }));
+            bin.extend_from_slice(&t.data);
+            let mut img = serde_json::json!({ "bufferView": first_bv + i, "mimeType": t.mime });
+            if !t.name.is_empty() {
+                img["name"] = serde_json::json!(t.name);
+            }
+            images.push(img);
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let samplers = self.samplers.iter().map(|s| {
+            let mut o = serde_json::Map::new();
+            for (k, &v) in ["magFilter", "minFilter", "wrapS", "wrapT"].iter().zip(s) {
+                if v != 0 {
+                    o.insert((*k).into(), v.into());
+                }
+            }
+            serde_json::Value::Object(o)
+        });
+        let textures = self.textures.iter().map(|&(source, sampler)| match sampler {
+            Some(sampler) => serde_json::json!({ "source": source, "sampler": sampler }),
+            None => serde_json::json!({ "source": source }),
+        });
+        [
+            views.into(),
+            images.into(),
+            samplers.collect::<Vec<_>>().into(),
+            textures.collect::<Vec<_>>().into(),
+        ]
+    }
 }
 
 fn gltf_material_dedup_key(mat: &Material) -> String {
@@ -934,13 +1019,36 @@ pub(crate) fn write_named_glb_bytes(
     }
 
     let mut used_extensions: BTreeSet<&'static str> = BTreeSet::new();
+    let mut textures = GlbTextures::default();
     let mats_json = if has_mats {
+        // A material samples its images only if every primitive drawn with it has TEXCOORD_0.
+        let mut gid_uvs: Vec<Option<bool>> = vec![None; mesh.materials.len()];
+        for p in &prims {
+            let e = &mut gid_uvs[p.gid];
+            *e = Some(e.unwrap_or(true) && !p.uvs.is_empty());
+        }
         let mats: Vec<serde_json::Value> = mesh
             .materials
             .iter()
-            .map(|mat| build_gltf_material(mat, &mut used_extensions))
+            .zip(&gid_uvs)
+            .map(|(mat, uvs)| {
+                let mut obj = build_gltf_material(mat, &mut used_extensions);
+                textures.attach(&mut obj, mat, uvs.unwrap_or(false));
+                obj
+            })
             .collect();
-        format!(r#","materials":{}"#, serde_json::Value::Array(mats))
+        let mut json = format!(r#","materials":{}"#, serde_json::Value::Array(mats));
+        if !textures.images.is_empty() {
+            let [views, images, samplers, texs] = textures.write(&mut bin, bv_idx);
+            for v in views.as_array().into_iter().flatten() {
+                bviews_json.push_str(&format!(",{v}"));
+            }
+            json.push_str(&format!(r#","images":{images},"textures":{texs}"#));
+            if !textures.samplers.is_empty() {
+                json.push_str(&format!(r#","samplers":{samplers}"#));
+            }
+        }
+        json
     } else {
         String::new()
     };
@@ -1101,6 +1209,7 @@ pub fn write_scene_glb_bytes_with_options(
     let mut accessors: Vec<serde_json::Value> = Vec::new();
     let mut gltf_materials: Vec<serde_json::Value> = Vec::new();
     let mut mat_dedup: HashMap<String, usize> = HashMap::new();
+    let mut textures = GlbTextures::default();
     let mut used_extensions: BTreeSet<&'static str> = BTreeSet::new();
     let mut gltf_meshes: Vec<serde_json::Value> = Vec::new();
     let mut proto_to_gltf_mesh: Vec<Option<usize>> = vec![None; prototypes.len()];
@@ -1216,10 +1325,18 @@ pub fn write_scene_glb_bytes_with_options(
             });
             if has_mats {
                 let mat = &mesh.materials[p.gid];
-                let key = gltf_material_dedup_key(mat);
+                let mut obj = build_gltf_material(mat, &mut used_extensions);
+                textures.attach(&mut obj, mat, !p.uvs.is_empty());
+                // Same factors but different images (or none) must stay separate materials.
+                let key = format!(
+                    "{}:{}:{}",
+                    gltf_material_dedup_key(mat),
+                    obj["pbrMetallicRoughness"]["baseColorTexture"],
+                    obj["emissiveTexture"]
+                );
                 let mslot = *mat_dedup.entry(key).or_insert_with(|| {
                     let idx = gltf_materials.len();
-                    gltf_materials.push(build_gltf_material(mat, &mut used_extensions));
+                    gltf_materials.push(obj);
                     idx
                 });
                 prim["material"] = serde_json::json!(mslot);
@@ -1531,6 +1648,11 @@ pub fn write_scene_glb_bytes_with_options(
     if gltf_nodes.is_empty() || root_node_indices.is_empty() {
         return Err("scene had no non-empty meshes to export".into());
     }
+    let texture_json = (!textures.images.is_empty()).then(|| {
+        let [views, images, samplers, texs] = textures.write(&mut bin, bviews.len());
+        bviews.extend(views.as_array().into_iter().flatten().cloned());
+        (images, samplers, texs)
+    });
     while bin.len() % 4 != 0 {
         bin.push(0);
     }
@@ -1547,6 +1669,13 @@ pub fn write_scene_glb_bytes_with_options(
     });
     if !gltf_materials.is_empty() {
         root["materials"] = serde_json::json!(gltf_materials);
+    }
+    if let Some((images, samplers, texs)) = texture_json {
+        root["images"] = images;
+        if samplers.as_array().is_some_and(|a| !a.is_empty()) {
+            root["samplers"] = samplers;
+        }
+        root["textures"] = texs;
     }
     if used_gpu_instancing {
         used_extensions.insert("EXT_mesh_gpu_instancing");

@@ -6,8 +6,21 @@ use crate::math::{Aabb, Vec3};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 pub type LineageId = u64;
+
+/// A glTF image kept as its encoded PNG or JPEG bytes (never decoded), with the sampler it was
+/// read with. Clones share the bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Texture {
+    pub name: String,
+    /// `image/png` or `image/jpeg`, the two image formats glTF 2.0 core allows.
+    pub mime: &'static str,
+    pub data: Arc<[u8]>,
+    /// glTF sampler `[magFilter, minFilter, wrapS, wrapT]`; `0` means the field is not set.
+    pub sampler: [u16; 4],
+}
 
 /// An immutable semantic face tag. Clones share one allocation, so copying a mesh does not copy
 /// every face's tag strings. Serialized as a plain string.
@@ -138,6 +151,12 @@ pub struct Material {
     /// Render both sides of faces (emits glTF `doubleSided: true`).
     #[serde(default)]
     pub double_sided: bool,
+    /// glTF `baseColorTexture`, sampled with the faces' `uvs` (`TEXCOORD_0`).
+    #[serde(skip)]
+    pub base_color_tex: Option<Texture>,
+    /// glTF `emissiveTexture`, sampled with the faces' `uvs` (`TEXCOORD_0`).
+    #[serde(skip)]
+    pub emissive_tex: Option<Texture>,
 }
 
 impl Default for Material {
@@ -152,6 +171,8 @@ impl Default for Material {
             transmission: 0.0,
             ior: 1.5,
             double_sided: false,
+            base_color_tex: None,
+            emissive_tex: None,
         }
     }
 }

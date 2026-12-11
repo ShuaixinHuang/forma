@@ -26,6 +26,12 @@
       "kind": "bug",
       "file": "tests/default-export.tear.ts",
       "token": "tpbt1_VFBCVAEBsxiADk5zZUMDAAECAAAAAAAAAwAAAAAAAgMAAAAArvNzOQ"
+    },
+    {
+      "id": "tangent-cut-preserves-volume",
+      "kind": "bug",
+      "file": "tests/contact.tear.ts",
+      "token": "tpbt1_VFBCVAEBsxiADk5zZUMCAAEDAAAAAAAAAwAAAABHouMc"
     }
   ]
 }

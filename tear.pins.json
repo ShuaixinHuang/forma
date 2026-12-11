@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "runner": "bun",
+  "outDir": "tests/tear-regressions",
+  "pins": [
+    {
+      "id": "duplicate-rollback-undo",
+      "kind": "bug",
+      "file": "tests/undo.tear.ts",
+      "token": "tpbt1_VFBCVAEBsxiADk5zZUMEAAADAAAAAAABAwAAAAAAAgMAAAAAAAIDAAAAAGopbvE"
+    },
+    {
+      "id": "part-preview-stale",
+      "kind": "bug",
+      "file": "tests/preview.tear.ts",
+      "token": "tpbt1_VFBCVAEBAxkeFdZKI4UCAAAFAAAAAAADBQAAAABrPaqe"
+    },
+    {
+      "id": "scene-preview-stale",
+      "kind": "bug",
+      "file": "tests/preview.tear.ts",
+      "token": "tpbt1_VFBCVAEB2oQN9tTHx08CAAAFAAAAAAAEBQAAAAD7sfmT"
+    },
+    {
+      "id": "wrong-default-part",
+      "kind": "bug",
+      "file": "tests/default-export.tear.ts",
+      "token": "tpbt1_VFBCVAEBsxiADk5zZUMDAAECAAAAAAAAAwAAAAAAAgMAAAAArvNzOQ"
+    }
+  ]
+}

@@ -362,3 +362,30 @@ fn edge_against_face_distinguishes_tangency_from_penetration() {
         assert_eq!(check_overlapping_components(&cylinder), expected, "x={x}");
     }
 }
+
+/// Seed 80, case 771. The cavity shares an edge with the outside at the
+/// re-entrant corner. Its negative shell bounds the same material.
+#[test]
+fn cavity_touching_a_reentrant_edge_is_not_a_second_solid() {
+    let c = Case {
+        grid: 0.37,
+        first: IBox { lo: [2, 1, 2], hi: [6, 6, 7] },
+        steps: vec![
+            (BoolOp::Union, IBox { lo: [5, 0, 1], hi: [9, 4, 5] }),
+            (BoolOp::Union, IBox { lo: [3, 2, 5], hi: [7, 5, 9] }),
+            (BoolOp::Difference, IBox { lo: [4, 2, 3], hi: [6, 3, 6] }),
+        ],
+    };
+    let (outcome, msg) = run_case(&c);
+    assert_eq!(outcome, Outcome::Pass, "{msg}");
+}
+
+#[test]
+fn cavity_crossing_the_outer_wall_still_reports_overlap() {
+    let mut outer = make_box(2.0, 2.0, 2.0, 1);
+    let mut cavity = make_box(1.0, 1.0, 1.0, 2);
+    cavity.flip_winding();
+    cavity.translate(Vec3::new(0.51, 0.0, 0.0));
+    outer.append_mesh(&cavity);
+    assert_eq!(check_overlapping_components(&outer), OverlapCheck::Overlap);
+}

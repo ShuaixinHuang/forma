@@ -6049,7 +6049,7 @@ fn tri_plane_overlap_interval(tri: &[Vec3; 3], dists: [f64; 3], line_dir: Vec3, 
     }
 }
 
-fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64, same_shell: bool) -> bool {
+fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64, distinct_solids: bool) -> bool {
     let s = scale.max(1e-9);
     let plane_eps = 1e-7 * s;
     let da = [
@@ -6100,13 +6100,13 @@ fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64, same_shell: bool) -> bool {
         return false;
     }
     // Neither triangle reaches both sides of the other's plane: they can only meet along their
-    // boundaries, e.g. where two solids touch along an edge (#190). Within one mesh that is contact,
-    // not a crossing. Between two shells it is still an overlap when each triangle lies on the
-    // other's inner side (outward normals): both shells then have solid in the wedge between them.
+    // boundaries, e.g. where two solids touch along an edge (#190). Only two distinct positive
+    // shells can both occupy the interior wedge. A cavity has reversed winding, so its inner
+    // side is material belonging to the surrounding shell. Crossings still use the interval test.
     let straddles = |d: &[f64; 3]| d.iter().any(|&x| x > exact_eps) && d.iter().any(|&x| x < -exact_eps);
     if !straddles(&da) && !straddles(&db) {
         let inner = |d: &[f64; 3]| d.iter().all(|&x| x <= exact_eps) && d.iter().any(|&x| x < -exact_eps);
-        if same_shell || !(inner(&da) && inner(&db)) {
+        if !distinct_solids || !(inner(&da) && inner(&db)) {
             return false;
         }
     }
@@ -6410,7 +6410,12 @@ fn overlap_pass(
             if j <= i {
                 continue;
             }
-            if tri_comp[j] != ca && tris_overlap_3d(ta, &tris[j], 1.0, false) {
+            let cb = tri_comp[j];
+            if cb == ca {
+                continue;
+            }
+            let distinct_solids = comp_vols[ca as usize] > 0.0 && comp_vols[cb as usize] > 0.0;
+            if tris_overlap_3d(ta, &tris[j], 1.0, distinct_solids) {
                 return Some(OverlapCheck::Overlap);
             }
         }
@@ -6602,7 +6607,7 @@ fn si_pair_overlaps(vi: [usize; 3], ti: &Tri, vj: [usize; 3], tj: &Tri) -> bool 
             }
         }
     }
-    tris_overlap_3d(ti, tj, 1.0, true)
+    tris_overlap_3d(ti, tj, 1.0, false)
 }
 
 /// Exact-geometry signature of one face for [`certify_from_operand`]: a triangle is keyed

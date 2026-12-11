@@ -786,6 +786,46 @@ mod look_at_camera_tests {
     }
 
     #[test]
+    fn coplanar_translucent_faces_blend_in_one_order_across_their_overlap() {
+        // Two translucent boxes overlap by half: their top faces share the plane z = 0.5.
+        let mut mesh = PolyMesh::new();
+        for (dx, rgb) in [(0.0, [0.3, 0.5, 0.8]), (0.5, [0.93, 0.6, 0.2])] {
+            let mut part = make_box(1.0, 1.0, 1.0, 0);
+            for p in &mut part.verts {
+                p.x += dx;
+            }
+            let mat = part.add_material(crate::mesh::Material {
+                color: [rgb[0], rgb[1], rgb[2], 0.55],
+                ..crate::mesh::Material::default()
+            });
+            for f in &mut part.faces {
+                f.mat_id = mat;
+            }
+            mesh.append_mesh(&part);
+        }
+        let c = Camera { eye: [3.5, -5., 3.5], target: [0.25, 0., 0.], up: [0., 0., 1.],
+            width: 400, height: 300, ortho_height: Some(2.6), fov_y_degrees: None };
+        render_camera_png_bytes(&mesh, &c).unwrap();
+        let frame = Frame::new(&c, &mesh).unwrap();
+        RENDER_POOL.with(|pool| {
+            let fb = pool.borrow();
+            // Colours at points spread over the overlap, kept away from its edges.
+            let samples: Vec<[u8; 3]> = (1..8).flat_map(|i| (1..8).map(move |j| (i, j)))
+                .map(|(i, j)| {
+                    let [x, y, _] = frame.project(Vec3::new(0.05 + 0.4 * f64::from(i) / 8.0, -0.45 + 0.9 * f64::from(j) / 8.0, 0.5));
+                    let k = (y as usize * fb.w + x as usize) * 3;
+                    [fb.rgb[k], fb.rgb[k + 1], fb.rgb[k + 2]]
+                })
+                .collect();
+            let spread = (0..3).map(|ch| {
+                let v = samples.iter().map(|s| s[ch]);
+                v.clone().max().unwrap_or(0) - v.min().unwrap_or(0)
+            }).max().unwrap_or(0);
+            assert!(spread <= 8, "colour spread {spread} over the overlap: {samples:?}");
+        });
+    }
+
+    #[test]
     fn free_camera_clips_geometry_behind_the_eye() {
         let mesh = make_box(2., 2., 2., 0);
         let mut c = camera();
@@ -934,6 +974,7 @@ fn render_framebuffer(
     // Pre-extract indexed triangles with face + corner normals & base colors (avoids re-projecting shared verts per face)
     struct RenderTri {
         verts: [usize; 3],
+        face: usize,
         face_n: Vec3,
         corner_n: [Vec3; 3],
         is_smooth: bool,
@@ -1019,6 +1060,7 @@ fn render_framebuffer(
                     || (n0 - n).len_sq() > 1e-6;
                 tris.push(RenderTri {
                     verts: [f.verts[ca], f.verts[cb], f.verts[cc]],
+                    face: fi,
                     face_n: n,
                     corner_n: [n0, n1, n2],
                     is_smooth,
@@ -1032,6 +1074,7 @@ fn render_framebuffer(
             for tri in mesh.triangulate_face(fi) {
                 tris.push(RenderTri {
                     verts: tri,
+                    face: fi,
                     face_n: n,
                     corner_n: [n, n, n],
                     is_smooth: false,
@@ -1134,8 +1177,11 @@ fn render_framebuffer(
                 let p1 = proj_verts[t.verts[1]];
                 let p2 = proj_verts[t.verts[2]];
                 if t.alpha < 0.995 {
-                    let avg_z = (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0);
-                    translucent_indices.push((avg_z, ti, back_facing));
+                    // Sort by the whole face's depth: per-triangle depths let the triangles of
+                    // two overlapping coplanar faces trade places, which drew diagonal bands.
+                    let fv = &mesh.faces[t.face].verts;
+                    let face_z = fv.iter().map(|&v| proj_verts[v][2]).sum::<f32>() / fv.len() as f32;
+                    translucent_indices.push((face_z, ti, back_facing));
                     continue;
                 }
                 let flip = if back_facing { -1.0 } else { 1.0 };
@@ -1187,7 +1233,7 @@ fn render_framebuffer(
             // Back-to-front alpha-blended translucent pass (tested against opaque zbuf)
             if !translucent_indices.is_empty() {
                 translucent_indices.sort_unstable_by(|a, b| {
-                    b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+                    b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1))
                 });
                 for &(_, ti, back_facing) in &translucent_indices {
                     let t = &tris[ti];

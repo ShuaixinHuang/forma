@@ -803,19 +803,55 @@ fn normalize_ccw_2d(pts_raw: &[(f64, f64)]) -> Result<Vec<(f64, f64)>, String> {
     Ok(pts)
 }
 
-/// Resample a closed 2D CCW polygon uniformly by perimeter arc-length to `n` vertices,
-/// phase-aligned so vertex 0 sits closest to angle 0 (+X from centroid) to prevent loft twist.
+/// Resample a closed 2D CCW polygon to `n` vertices. When `pts_raw.len() <= n`, preserves every
+/// original corner vertex exactly by subdividing edges proportionally to length; otherwise
+/// resamples uniformly by perimeter arc-length.
 fn resample_closed_2d(pts_raw: &[(f64, f64)], n: usize) -> Result<Vec<(f64, f64)>, String> {
     let pts = normalize_ccw_2d(pts_raw)?;
     let m = pts.len();
+    if m == n {
+        return Ok(pts);
+    }
+    let seg_lens: Vec<f64> = (0..m)
+        .map(|i| {
+            let a = pts[i];
+            let b = pts[(i + 1) % m];
+            (b.0 - a.0).hypot(b.1 - a.1)
+        })
+        .collect();
+    if m < n {
+        let mut counts = vec![1usize; m];
+        for _ in m..n {
+            let mut best_i = 0usize;
+            let mut best_step = -1.0f64;
+            for i in 0..m {
+                let step = seg_lens[i] / (counts[i] as f64);
+                if step > best_step {
+                    best_step = step;
+                    best_i = i;
+                }
+            }
+            counts[best_i] += 1;
+        }
+        let mut sampled = Vec::with_capacity(n);
+        for i in 0..m {
+            let a = pts[i];
+            let b = pts[(i + 1) % m];
+            let c = counts[i];
+            for k in 0..c {
+                let t = (k as f64) / (c as f64);
+                sampled.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+            }
+        }
+        return Ok(sampled);
+    }
+    let total: f64 = seg_lens.iter().sum();
     let mut cum = Vec::with_capacity(m + 1);
-    let mut total = 0.0f64;
-    cum.push(total);
-    for i in 0..m {
-        let a = pts[i];
-        let b = pts[(i + 1) % m];
-        total += (b.0 - a.0).hypot(b.1 - a.1);
-        cum.push(total);
+    let mut acc = 0.0f64;
+    cum.push(acc);
+    for &len in &seg_lens {
+        acc += len;
+        cum.push(acc);
     }
     let mut sampled = Vec::with_capacity(n);
     let mut seg = 0usize;
@@ -919,8 +955,9 @@ pub fn make_loft_ext(
                 .into(),
         );
     }
-    let exact_corners = all_same_k && (segs == 0 || (segs == k0 && k0 < 16));
-    let segs = if exact_corners {
+    // Equal-size rings already have a one-to-one correspondence. Resampling
+    // them rounds off corners and introduces slivers for subsequent bevels.
+    let segs = if all_same_k {
         k0
     } else {
         segs.clamp(8, 128)
@@ -928,7 +965,7 @@ pub fn make_loft_ext(
 
     let mut rings_2d: Vec<(f64, Vec<(f64, f64)>)> = Vec::with_capacity(ordered.len());
     for (z, prof) in &ordered {
-        let mut resampled = if exact_corners {
+        let mut resampled = if all_same_k {
             normalize_ccw_2d(prof)?
         } else {
             resample_closed_2d(prof, segs)?

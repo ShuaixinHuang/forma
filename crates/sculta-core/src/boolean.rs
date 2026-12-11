@@ -2485,6 +2485,316 @@ fn extract_tris_geom_only(
     }
 }
 
+/// Make edges where solids touch conform (#190): split a triangle edge whose half-edges do not
+/// balance (as many in each direction) at every vertex of another unbalanced edge that lies on it
+/// to round-off precision. `eliminate_t_junctions` works with a seam tolerance and so refuses to
+/// split an edge whose sub-edges are already used twice; where two shells touch along a line those
+/// sub-edges are used three or four times, and the edge stays unsplit. Here only vertices exactly on
+/// the edge (`1e-9` of the edge length, far below any weld tolerance) are used, so no geometry
+/// moves and no near-miss vertex is pulled in.
+fn conform_touching_edges(mesh: &mut PolyMesh, fz: &Frozen) {
+    let frozen = fz.mask(&mesh.verts);
+    for _ in 0..4 {
+        let mut keys: Vec<(u64, i32)> = Vec::with_capacity(mesh.faces.len() * 3);
+        for f in &mesh.faces {
+            let n = f.verts.len();
+            for k in 0..n {
+                let (u, v) = (f.verts[k], f.verts[(k + 1) % n]);
+                if u == v {
+                    continue;
+                }
+                let (lo, hi, s) = if u < v { (u, v, 1) } else { (v, u, -1) };
+                keys.push((((lo as u64) << 32) | hi as u64, s));
+            }
+        }
+        keys.sort_unstable();
+        let mut unbalanced: Vec<u64> = Vec::new();
+        let mut i = 0;
+        while i < keys.len() {
+            let mut j = i;
+            let mut sum = 0;
+            while j < keys.len() && keys[j].0 == keys[i].0 {
+                sum += keys[j].1;
+                j += 1;
+            }
+            if sum != 0 && !fz.seam_edge(&frozen, &mesh.verts, keys[i].0) {
+                unbalanced.push(keys[i].0);
+            }
+            i = j;
+        }
+        if unbalanced.is_empty() || unbalanced.len() > 4096 {
+            return;
+        }
+        let mut cand: Vec<usize> = unbalanced
+            .iter()
+            .flat_map(|&e| [(e >> 32) as usize, (e & 0xFFFF_FFFF) as usize])
+            .collect();
+        cand.sort_unstable();
+        cand.dedup();
+        let mut did_split = false;
+        let n_faces = mesh.faces.len();
+        for fi in 0..n_faces {
+            if mesh.faces[fi].verts.len() != 3 {
+                continue;
+            }
+            let tri = [mesh.faces[fi].verts[0], mesh.faces[fi].verts[1], mesh.faces[fi].verts[2]];
+            for ei in 0..3 {
+                let (a_id, b_id, c_id) = (tri[ei], tri[(ei + 1) % 3], tri[(ei + 2) % 3]);
+                let key = ((a_id.min(b_id) as u64) << 32) | a_id.max(b_id) as u64;
+                if unbalanced.binary_search(&key).is_err() {
+                    continue;
+                }
+                let (a, b) = (mesh.verts[a_id], mesh.verts[b_id]);
+                let ab = b - a;
+                let len_sq = ab.len_sq();
+                if len_sq <= 0.0 {
+                    continue;
+                }
+                let tol_sq = 1e-18 * len_sq;
+                let mut hits: SmallVec<[(f64, usize); 4]> = SmallVec::new();
+                for &w in &cand {
+                    if w == a_id || w == b_id || w == c_id {
+                        continue;
+                    }
+                    let q = mesh.verts[w];
+                    let t = (q - a).dot(ab) / len_sq;
+                    if t <= 1e-9 || t >= 1.0 - 1e-9 {
+                        continue;
+                    }
+                    if (q - (a + ab * t)).len_sq() <= tol_sq {
+                        hits.push((t, w));
+                    }
+                }
+                if hits.is_empty() {
+                    continue;
+                }
+                hits.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
+                // Coincident hits (unwelded duplicates) would emit a zero-area triangle.
+                hits.dedup_by(|x, y| mesh.verts[x.1] == mesh.verts[y.1]);
+                let f = mesh.faces[fi].clone();
+                let mut prev = a_id;
+                for &(_, w) in &hits {
+                    let mut nf = f.clone();
+                    nf.verts = SmallVec::from_slice(&[prev, w, c_id]);
+                    mesh.faces.push(nf);
+                    prev = w;
+                }
+                mesh.faces[fi].verts = SmallVec::from_slice(&[prev, b_id, c_id]);
+                did_split = true;
+                break;
+            }
+        }
+        if !did_split {
+            return;
+        }
+    }
+}
+
+/// Separate solids that touch only along an edge or at a vertex (#190).
+///
+/// Welding makes two shells that touch along an edge share it: the edge then has four half-edges
+/// (non-manifold), and two shells that touch at a corner share a vertex whose faces form two
+/// separate fans (a non-manifold vertex). Both are exact results of the boolean, not defects, and
+/// repairing them by snapping or perturbing the operands moves vertices and changes the volume.
+///
+/// Instead, the faces around an edge with `k` forward and `k` backward half-edges are ordered by
+/// angle and paired with a neighbour, which alternates in direction, so every pair bounds one
+/// wedge of solid (or, if that leaves the edge shared, one wedge of empty space). Every vertex
+/// whose edges are all paired then gets one copy per fan of faces connected through those pairs.
+/// Geometry is never moved. Vertices next to an edge that cannot be paired are left alone for the
+/// later repairs. Returns true when anything was split.
+fn split_touching_solids(mesh: &mut PolyMesh) -> bool {
+    const NONE: u32 = u32::MAX;
+    let nv = mesh.verts.len();
+    // Half-edge `h` is corner `k` of face `f` going `f[k] -> f[k + 1]`; `base[f] + k` indexes it.
+    let mut base: Vec<u32> = Vec::with_capacity(mesh.faces.len() + 1);
+    let mut total = 0u32;
+    for f in &mesh.faces {
+        base.push(total);
+        total += f.verts.len() as u32;
+    }
+    base.push(total);
+    let nh = total as usize;
+    if nh == 0 {
+        return false;
+    }
+    let mut he_face: Vec<u32> = Vec::with_capacity(nh);
+    let mut keys: Vec<(u64, u32)> = Vec::with_capacity(nh);
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let n = f.verts.len();
+        for k in 0..n {
+            let (u, v) = (f.verts[k], f.verts[(k + 1) % n]);
+            he_face.push(fi as u32);
+            if u == v || u >= nv || v >= nv {
+                continue;
+            }
+            let (lo, hi) = if u < v { (u, v) } else { (v, u) };
+            keys.push((((lo as u64) << 32) | hi as u64, base[fi] + k as u32));
+        }
+    }
+    keys.sort_unstable();
+    let he_verts = |h: u32| -> (usize, usize) {
+        let fi = he_face[h as usize] as usize;
+        let f = &mesh.faces[fi].verts;
+        let k = (h - base[fi]) as usize;
+        (f[k], f[(k + 1) % f.len()])
+    };
+    let next_he = |h: u32| -> u32 {
+        let fi = he_face[h as usize] as usize;
+        let n = base[fi + 1] - base[fi];
+        base[fi] + (h - base[fi] + 1) % n
+    };
+
+    let mut mate: Vec<u32> = vec![NONE; nh];
+    // Non-manifold edges: half-edges sorted by angle around the edge, starting with one that has
+    // solid on its positive-angle side, so pairs (0,1),(2,3).. bound solid and (1,2)..(m-1,0) gaps.
+    let mut nm_fans: Vec<SmallVec<[u32; 8]>> = Vec::new();
+    let mut normals: Vec<Option<Vec3>> = vec![None; mesh.faces.len()];
+    let mut i = 0;
+    while i < keys.len() {
+        let mut j = i + 1;
+        while j < keys.len() && keys[j].0 == keys[i].0 {
+            j += 1;
+        }
+        let group = &keys[i..j];
+        i = j;
+        let lo = (group[0].0 >> 32) as usize;
+        let fwd = group.iter().filter(|&&(_, h)| he_verts(h).0 == lo).count();
+        if group.len() == 2 && fwd == 1 {
+            mate[group[0].1 as usize] = group[1].1;
+            mate[group[1].1 as usize] = group[0].1;
+            continue;
+        }
+        if group.len() < 4 || 2 * fwd != group.len() {
+            continue;
+        }
+        let hi = (group[0].0 & 0xFFFF_FFFF) as usize;
+        let d = (mesh.verts[hi] - mesh.verts[lo]).normalized();
+        if d.len_sq() < 0.5 {
+            continue;
+        }
+        // (angle around the edge, solid on the positive-angle side, half-edge)
+        let mut fan: SmallVec<[(f64, bool, u32); 8]> = SmallVec::new();
+        let mut r = Vec3::ZERO;
+        for &(_, h) in group {
+            let fi = he_face[h as usize] as usize;
+            let n = *normals[fi].get_or_insert_with(|| mesh.face_normal(fi));
+            let e = if he_verts(h).0 == lo { d } else { -d };
+            // Direction from the edge into the face (left of the half-edge seen from outside).
+            let into = n.cross(e);
+            if n.len_sq() < 0.5 || into.len_sq() < 0.5 {
+                break;
+            }
+            if r == Vec3::ZERO {
+                r = into;
+            }
+            let ang = into.dot(d.cross(r)).atan2(into.dot(r));
+            fan.push((ang, d.cross(into).dot(n) < 0.0, h));
+        }
+        if fan.len() != group.len() {
+            continue;
+        }
+        fan.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        let m = fan.len();
+        let start = if fan[0].1 { 0 } else { 1 };
+        // Faces must alternate solid-after / solid-before and direction, at distinct angles.
+        let valid = (0..m).all(|t| {
+            let a = fan[(start + t) % m];
+            let b = fan[(start + t + 1) % m];
+            let gap = (b.0 - a.0).rem_euclid(2.0 * PI);
+            a.1 == (t % 2 == 0) && b.1 != a.1 && he_verts(a.2).0 != he_verts(b.2).0 && gap > 1e-9
+        });
+        if valid {
+            nm_fans.push((0..m).map(|t| fan[(start + t) % m].2).collect());
+        }
+    }
+
+    // Corner `c` (same index as its outgoing half-edge) sits at vertex `f[k]`. Corners sharing a
+    // paired edge at that vertex form one fan; a vertex touching an unpaired edge is not split.
+    let mut blocked = vec![false; nv];
+    let mut solid_pairs = vec![true; nm_fans.len()];
+    let mut parent: Vec<u32> = Vec::new();
+    for attempt in 0..2 {
+        for (fan, &solid) in nm_fans.iter().zip(&solid_pairs) {
+            let m = fan.len();
+            let off = if solid { 0 } else { 1 };
+            for t in (0..m).step_by(2) {
+                let (a, b) = (fan[(t + off) % m], fan[(t + off + 1) % m]);
+                mate[a as usize] = b;
+                mate[b as usize] = a;
+            }
+        }
+        parent.clear();
+        parent.extend(0..nh as u32);
+        blocked.fill(false);
+        for h in 0..nh as u32 {
+            let (u, v) = he_verts(h);
+            if u >= nv || v >= nv {
+                continue;
+            }
+            let m = mate[h as usize];
+            if u == v || m == NONE {
+                blocked[u] = true;
+                blocked[v] = true;
+                continue;
+            }
+            // `h` leaves corner `h` at `u`; its mate (v -> u) enters `u` at corner `next_he(m)`.
+            crate::invariants::dsu_union(&mut parent, h, next_he(m));
+        }
+        if attempt == 1 {
+            break;
+        }
+        // Where the solid wedges stay joined around both ends (their fans close through other
+        // faces), the copies of the edge would share both endpoints: pair the empty wedges instead.
+        let mut changed = false;
+        for (fi, fan) in nm_fans.iter().enumerate() {
+            let mut ends: SmallVec<[(u32, u32); 4]> = SmallVec::new();
+            for t in (0..fan.len()).step_by(2) {
+                let h = fan[t];
+                let (ra, rb) = (
+                    crate::invariants::dsu_find(&mut parent, h),
+                    crate::invariants::dsu_find(&mut parent, next_he(h)),
+                );
+                let (u, v) = he_verts(h);
+                ends.push(if u < v { (ra, rb) } else { (rb, ra) });
+            }
+            ends.sort_unstable();
+            if ends.windows(2).any(|w| w[0] == w[1]) {
+                solid_pairs[fi] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut first_root: Vec<u32> = vec![NONE; nv];
+    // New vertex per extra fan, keyed by the fan's DSU root (lookup only, so order-independent).
+    let mut extra: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    let mut split_any = false;
+    for fi in 0..mesh.faces.len() {
+        for k in 0..mesh.faces[fi].verts.len() {
+            let v = mesh.faces[fi].verts[k];
+            if v >= nv || blocked[v] {
+                continue;
+            }
+            let r = crate::invariants::dsu_find(&mut parent, base[fi] + k as u32);
+            if first_root[v] == NONE {
+                first_root[v] = r;
+            } else if first_root[v] != r {
+                let nvi = *extra.entry(r).or_insert_with(|| {
+                    mesh.verts.push(mesh.verts[v]);
+                    mesh.verts.len() - 1
+                });
+                mesh.faces[fi].verts[k] = nvi;
+                split_any = true;
+            }
+        }
+    }
+    split_any
+}
+
 fn assemble_clean_mesh(
     out_tris: Vec<OutTri>,
     tag_table: &[(SmallVec<[Tag; 2]>, u32)],
@@ -2542,10 +2852,14 @@ fn assemble_clean_mesh(
 
     m.weld_and_clean(1e-6);
     cancel_opposing_and_dup_tris(&mut m);
+    split_touching_solids(&mut m);
     let mut bad = count_bad_or_unoriented_edges(&m, fz);
     if bad > 0 {
         eliminate_t_junctions(&mut m, 1e-5, fz);
         cancel_opposing_and_dup_tris(&mut m);
+        conform_touching_edges(&mut m, fz);
+        cancel_opposing_and_dup_tris(&mut m);
+        split_touching_solids(&mut m);
         bad = count_bad_or_unoriented_edges(&m, fz);
         if bad > 0 {
             repair_seam_micro_edges(&mut m, fz);
@@ -4962,6 +5276,14 @@ fn boolean_op_unchecked(
     Ok((res, prov))
 }
 
+// A shared face, edge or vertex has zero volume. Use strict comparisons here
+// so even a very thin positive overlap still reaches the splitter.
+fn bounds_share_volume(a: &Aabb, b: &Aabb) -> bool {
+    let lo = a.min.max(b.min);
+    let hi = a.max.min(b.max);
+    lo.x < hi.x && lo.y < hi.y && lo.z < hi.z
+}
+
 fn boolean_op_unchecked_core(
     a_op: OperandA<'_>,
     b: &PolyMesh,
@@ -5016,7 +5338,10 @@ fn boolean_op_unchecked_core(
     let scale = ext.x.max(ext.y).max(ext.z).max(1e-9);
     let rel_eps = 1e-5 * scale;
 
-    if !bb_a.overlaps(&bb_b, rel_eps) {
+    // Unions still need to merge coincident faces.
+    if !bb_a.overlaps(&bb_b, rel_eps)
+        || (op != BoolOp::Union && !bounds_share_volume(&bb_a, &bb_b))
+    {
         return Ok((
             match op {
                 BoolOp::Union => {
@@ -5543,11 +5868,16 @@ pub fn boolean_batch_owned_certified(
     // clusters tight for LocalPatch & root-AABB rejection instead of spanning opposite plate edges).
     const MAX_BATCH_TOOLS: usize = 4;
     const MAX_BATCH_FACES: usize = 256;
-    let target_scale = acc.aabb().size().len().max(1e-6);
+    let target_bounds = acc.aabb();
+    let target_scale = target_bounds.size().len().max(1e-6);
     let disj_eps = (1e-4_f64).min(1e-4 * target_scale);
     let bbs: Vec<Aabb> = tools.iter().map(|t| t.aabb()).collect();
     let dims: Vec<f64> = bbs.iter().map(|bb| bb.size().len()).collect();
-    let mut used = vec![false; tools.len()];
+    // Discard tangent cutters before grouping. A merged tool's bounds can
+    // overlap the target even when one of its cutters only touches it.
+    let mut used: Vec<bool> = bbs.iter()
+        .map(|bb| op == BoolOp::Difference && !bounds_share_volume(&target_bounds, bb))
+        .collect();
     for i in 0..tools.len() {
         if used[i] {
             continue;
@@ -5719,7 +6049,7 @@ fn tri_plane_overlap_interval(tri: &[Vec3; 3], dists: [f64; 3], line_dir: Vec3, 
     }
 }
 
-fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64) -> bool {
+fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64, same_shell: bool) -> bool {
     let s = scale.max(1e-9);
     let plane_eps = 1e-7 * s;
     let da = [
@@ -5761,8 +6091,26 @@ fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64) -> bool {
     {
         return false;
     }
-    let d = line_dir.normalized();
+    // An edge can touch the interior of a face without penetrating it. The face then
+    // straddles the edge triangle's plane, but the edge triangle lies entirely outside.
+    // An inward adjacent triangle (a genuine crossing) still gets tested independently.
     let exact_eps = 1e-12 * s;
+    let outside = |ds: &[f64; 3]| ds.iter().all(|&x| x >= -exact_eps) && ds.iter().any(|&x| x > exact_eps);
+    if outside(&da) || outside(&db) {
+        return false;
+    }
+    // Neither triangle reaches both sides of the other's plane: they can only meet along their
+    // boundaries, e.g. where two solids touch along an edge (#190). Within one mesh that is contact,
+    // not a crossing. Between two shells it is still an overlap when each triangle lies on the
+    // other's inner side (outward normals): both shells then have solid in the wedge between them.
+    let straddles = |d: &[f64; 3]| d.iter().any(|&x| x > exact_eps) && d.iter().any(|&x| x < -exact_eps);
+    if !straddles(&da) && !straddles(&db) {
+        let inner = |d: &[f64; 3]| d.iter().all(|&x| x <= exact_eps) && d.iter().any(|&x| x < -exact_eps);
+        if same_shell || !(inner(&da) && inner(&db)) {
+            return false;
+        }
+    }
+    let d = line_dir.normalized();
     let Some((ta0, ta1)) = tri_plane_overlap_interval(&a.v, da, d, exact_eps) else {
         return false;
     };
@@ -6062,7 +6410,7 @@ fn overlap_pass(
             if j <= i {
                 continue;
             }
-            if tri_comp[j] != ca && tris_overlap_3d(ta, &tris[j], 1.0) {
+            if tri_comp[j] != ca && tris_overlap_3d(ta, &tris[j], 1.0, false) {
                 return Some(OverlapCheck::Overlap);
             }
         }
@@ -6254,7 +6602,7 @@ fn si_pair_overlaps(vi: [usize; 3], ti: &Tri, vj: [usize; 3], tj: &Tri) -> bool 
             }
         }
     }
-    tris_overlap_3d(ti, tj, 1.0)
+    tris_overlap_3d(ti, tj, 1.0, true)
 }
 
 /// Exact-geometry signature of one face for [`certify_from_operand`]: a triangle is keyed

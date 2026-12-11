@@ -2747,7 +2747,7 @@ impl<'a> Parser<'a> {
                     0
                 } else {
                     let s = whole_count(get_num_any(1, &["segs", "segments"], Some(24.0))?, &ctx)?;
-                    if !(all_same_k && s == k0 && k0 < 16) {
+                    if !all_same_k {
                         warn_if_clamped(self.scene, "loft", "segs", s, 8, 128);
                     }
                     s

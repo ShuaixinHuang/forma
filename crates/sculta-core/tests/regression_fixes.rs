@@ -2,7 +2,7 @@ use sculta_core::boolean::has_overlapping_components;
 use sculta_core::export::{write_glb_bytes, write_scene_glb_bytes};
 use sculta_core::import::read_glb_bytes;
 use sculta_core::math::Vec3;
-use sculta_core::mesh::{Material, PolyMesh};
+use sculta_core::mesh::{Material, PolyMesh, Texture};
 use sculta_core::primitives::{make_box, make_cylinder};
 use sculta_core::render::{render_blueprint_svg_string, render_quad_png_bytes, render_view_png_bytes};
 use sculta_core::uv::unwrap_lscm;
@@ -489,6 +489,186 @@ fn test_glb_import_keeps_texcoord0_through_a_round_trip() {
     json["accessors"][uv_acc_i].as_object_mut().expect("uv accessor object").remove("bufferView");
     let no_view = read_glb_bytes(&assemble_glb(&json, &new_bin)).expect("import UVs without a bufferView");
     assert!(no_view.faces.iter().all(|f| f.uvs.is_empty()), "no bufferView: no UVs, no error");
+}
+
+/// A 2x2 RGB PNG (red and blue columns).
+const TINY_PNG: [u8; 73] = [
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0xFD, 0xD4, 0x9A, 0x73, 0x00, 0x00, 0x00, 0x10, 0x49,
+    0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0x00, 0x04, 0xFF, 0x19, 0x20, 0x14, 0x00, 0x1B, 0xF2, 0x03, 0xFD,
+    0xD6, 0x96, 0xF2, 0x2B, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+/// The bytes of every image in a GLB, in `images` order.
+fn glb_image_bytes(glb: &[u8]) -> Vec<Vec<u8>> {
+    let (json, bin) = parse_glb(glb);
+    json["images"]
+        .as_array()
+        .map(|imgs| {
+            imgs.iter()
+                .map(|img| {
+                    let bv = &json["bufferViews"][img["bufferView"].as_u64().expect("image bufferView") as usize];
+                    let off = bv["byteOffset"].as_u64().unwrap_or(0) as usize;
+                    bin[off..off + bv["byteLength"].as_u64().expect("byteLength") as usize].to_vec()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// An unwrapped box whose one material carries a PNG base-colour image (clamped, nearest) and a
+/// JPEG emissive image (bytes are never decoded, so a JPEG header is enough).
+fn textured_box() -> PolyMesh {
+    let mut m = make_box(1.0, 1.0, 1.0, 1);
+    unwrap_lscm(&mut m, 45.0, 0.01).expect("unwrap box");
+    m.materials = vec![Material {
+        name: "label".into(),
+        color: [1.0; 4],
+        emissive: [1.0; 3],
+        base_color_tex: Some(Texture {
+            name: "albedo".into(),
+            mime: "image/png",
+            data: Arc::from(&TINY_PNG[..]),
+            sampler: [9728, 9728, 33071, 33071],
+        }),
+        emissive_tex: Some(Texture {
+            name: String::new(),
+            mime: "image/jpeg",
+            data: Arc::from(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0xFF, 0xD9][..]),
+            sampler: [0; 4],
+        }),
+        ..Default::default()
+    }];
+    for f in &mut m.faces {
+        f.mat_id = 0;
+    }
+    m
+}
+
+#[test]
+fn test_glb_round_trip_keeps_base_colour_and_emissive_images() {
+    // glTF 2.0 "Images": PNG or JPEG bytes, which a round trip can copy without decoding them.
+    let glb = write_glb_bytes(&textured_box(), true).expect("export textured box");
+    let (json, _) = parse_glb(&glb);
+    assert_eq!(json["images"].as_array().map(Vec::len), Some(2), "both images written: {}", json["images"]);
+    assert_eq!(json["images"][0]["mimeType"], "image/png");
+    assert_eq!(json["images"][0]["name"], "albedo");
+    assert_eq!(json["images"][1]["mimeType"], "image/jpeg");
+    assert_eq!(json["samplers"][0], serde_json::json!({"magFilter": 9728, "minFilter": 9728, "wrapS": 33071, "wrapT": 33071}));
+    assert_eq!(json["samplers"].as_array().map(Vec::len), Some(1), "an unset sampler stays unset (glTF defaults)");
+    let mat = &json["materials"][0];
+    let base = mat["pbrMetallicRoughness"]["baseColorTexture"]["index"].as_u64().expect("baseColorTexture") as usize;
+    let emis = mat["emissiveTexture"]["index"].as_u64().expect("emissiveTexture") as usize;
+    assert_eq!(json["textures"][base], serde_json::json!({"source": 0, "sampler": 0}));
+    assert_eq!(json["textures"][emis], serde_json::json!({"source": 1}));
+    assert!(json["meshes"][0]["primitives"][0]["attributes"].get("TEXCOORD_0").is_some());
+
+    let imported = read_glb_bytes(&glb).expect("import textured box");
+    let m = imported.materials.iter().find(|m| m.name == "label").expect("label material");
+    let t = m.base_color_tex.as_ref().expect("base-colour image kept");
+    assert_eq!((t.mime, &*t.data, t.sampler, t.name.as_str()), ("image/png", &TINY_PNG[..], [9728, 9728, 33071, 33071], "albedo"));
+    assert_eq!(m.emissive_tex.as_ref().map(|t| t.mime), Some("image/jpeg"));
+
+    let again = write_glb_bytes(&imported, true).expect("re-export");
+    assert_eq!(glb_image_bytes(&again), glb_image_bytes(&glb), "image bytes survive unchanged");
+    let (json2, _) = parse_glb(&again);
+    assert_eq!(json2["samplers"], json["samplers"]);
+
+    // One image shared by two parts of a scene is written once.
+    let part = Arc::new(imported);
+    let scene = write_scene_glb_bytes(&[("a", &part, [0.0; 3]), ("b", &part, [3.0, 0.0, 0.0])], true).expect("scene");
+    let (sj, _) = parse_glb(&scene);
+    assert_eq!(glb_image_bytes(&scene), glb_image_bytes(&glb), "scene keeps each image once");
+    assert!(sj["materials"].as_array().expect("materials").iter().any(|m| m["pbrMetallicRoughness"].get("baseColorTexture").is_some()));
+}
+
+#[test]
+fn scene_preserves_distinct_texture_samplers() {
+    let a = Arc::new(textured_box());
+    let mut b = (*a).clone();
+    b.materials[0].base_color_tex.as_mut().expect("albedo").sampler = [9729, 9729, 10497, 10497];
+    let b = Arc::new(b);
+    let glb = write_scene_glb_bytes(&[("a", &a, [0.0; 3]), ("b", &b, [3.0, 0.0, 0.0])], true)
+        .expect("export differently sampled boxes");
+    let (doc, _) = parse_glb(&glb);
+    assert_eq!(doc["images"].as_array().expect("images").len(), 2);
+    let filters: Vec<_> = doc["nodes"].as_array().expect("nodes").iter().map(|node| {
+        let mesh = node["mesh"].as_u64().expect("mesh") as usize;
+        let mat = doc["meshes"][mesh]["primitives"][0]["material"].as_u64().expect("material") as usize;
+        let tex = doc["materials"][mat]["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+            .as_u64().expect("base texture") as usize;
+        let sampler = doc["textures"][tex]["sampler"].as_u64().expect("sampler") as usize;
+        doc["samplers"][sampler]["magFilter"].as_u64().expect("filter")
+    }).collect();
+    assert_eq!(filters, [9728, 9729]);
+}
+
+#[test]
+fn test_glb_images_only_written_where_they_can_be_sampled() {
+    // Faces without UVs: the primitive has no TEXCOORD_0, so its material must not reference an
+    // image (the Khronos validator rejects that) and no image is written at all.
+    let mut no_uv = textured_box();
+    for f in &mut no_uv.faces {
+        f.uvs.clear();
+    }
+    for glb in [
+        write_glb_bytes(&no_uv, true).expect("export"),
+        write_scene_glb_bytes(&[("p", &Arc::new(no_uv.clone()), [0.0; 3])], true).expect("scene"),
+    ] {
+        let (json, _) = parse_glb(&glb);
+        assert!(json["meshes"][0]["primitives"][0]["attributes"].get("TEXCOORD_0").is_none());
+        assert!(json.get("images").is_none() && json.get("textures").is_none(), "{json}");
+        assert!(json["materials"][0]["pbrMetallicRoughness"].get("baseColorTexture").is_none());
+        assert!(json["materials"][0].get("emissiveTexture").is_none());
+    }
+
+    // On import, an image sampled through TEXCOORD_1, or one that is neither PNG nor JPEG, is dropped.
+    let glb = write_glb_bytes(&textured_box(), true).expect("export");
+    let (mut json, bin) = parse_glb(&glb);
+    json["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["texCoord"] = serde_json::json!(1);
+    let mut bin = bin.to_vec();
+    let jpeg_bv = &json["bufferViews"][json["images"][1]["bufferView"].as_u64().expect("bv") as usize];
+    let jpeg_off = jpeg_bv["byteOffset"].as_u64().expect("offset") as usize;
+    bin[jpeg_off..jpeg_off + 4].copy_from_slice(b"RIFF");
+    let m = read_glb_bytes(&assemble_glb(&json, &bin)).expect("import");
+    let mat = m.materials.iter().find(|m| m.name == "label").expect("label material");
+    assert!(mat.base_color_tex.is_none(), "TEXCOORD_1 image dropped");
+    assert!(mat.emissive_tex.is_none(), "unknown image format dropped");
+    assert!(mat.color.iter().all(|c| (c - 1.0).abs() < 1e-4), "the material itself is kept");
+}
+
+#[test]
+fn test_glb_import_copies_no_more_image_bytes_than_the_file_holds() {
+    // Many images may point at the same bytes; each is copied, so the copies are capped at the
+    // size of the binary chunk instead of growing with the number of images.
+    let glb = write_glb_bytes(&textured_box(), true).expect("export");
+    let (mut json, bin) = parse_glb(&glb);
+    let png_view = json["images"][0]["bufferView"].clone();
+    let prim = json["meshes"][0]["primitives"][0].clone();
+    let n = 100;
+    for k in 0..n {
+        json["images"].as_array_mut().expect("images").push(serde_json::json!({ "bufferView": png_view, "mimeType": "image/png" }));
+        let img = json["images"].as_array().expect("images").len() - 1;
+        json["textures"].as_array_mut().expect("textures").push(serde_json::json!({ "source": img }));
+        let tex = json["textures"].as_array().expect("textures").len() - 1;
+        json["materials"].as_array_mut().expect("materials").push(serde_json::json!({
+            "name": format!("m{k}"), "pbrMetallicRoughness": { "baseColorTexture": { "index": tex } }
+        }));
+        let mut p = prim.clone();
+        p["material"] = serde_json::json!(json["materials"].as_array().expect("materials").len() - 1);
+        json["meshes"][0]["primitives"].as_array_mut().expect("primitives").push(p);
+    }
+    let m = read_glb_bytes(&assemble_glb(&json, bin)).expect("import");
+    let kept: usize = m
+        .materials
+        .iter()
+        .flat_map(|m| [&m.base_color_tex, &m.emissive_tex])
+        .flatten()
+        .map(|t| t.data.len())
+        .sum();
+    assert!(n * TINY_PNG.len() > bin.len(), "the test asks for more bytes than the file holds");
+    assert!(kept <= bin.len(), "image copies bounded by the file: kept {kept} of {} bytes", bin.len());
+    assert!(m.materials.iter().any(|m| m.base_color_tex.is_some()), "images within the budget are kept");
 }
 
 #[test]

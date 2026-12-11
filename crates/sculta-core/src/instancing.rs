@@ -704,6 +704,11 @@ pub fn deduplicate_scene_nodes<'a>(nodes: &[SceneExportNode<'a>]) -> Deduplicate
         let mut matched: Option<(usize, Trs)> = None;
 
         for entry in bucket.iter_mut() {
+            // The structural hash omits texture data. Only share a prototype
+            // when its material bindings (including samplers) also match.
+            if entry.mesh.materials != node.mesh.materials {
+                continue;
+            }
             if !entry.frame_computed {
                 entry.frame = select_canonical_frame(entry.mesh);
                 entry.frame_computed = true;

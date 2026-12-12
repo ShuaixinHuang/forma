@@ -184,6 +184,9 @@ fn parse_prim(
                 prof.push(parse_pair(tokens[idx], line)?);
                 idx += 1;
             }
+            if let Some(w) = sculta_core::primitives::revolve_fill_warning(&prof) {
+                scene.push_warning(w);
+            }
             sculta_core::primitives::make_revolve(&prof, segs, op_id)
                 .map_err(|e| format!("line {line}: {e}"))?
         }

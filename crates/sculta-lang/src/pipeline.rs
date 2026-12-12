@@ -2714,6 +2714,9 @@ impl<'a> Parser<'a> {
                 let prof = prof_val.as_vec2_list(&ctx)?;
                 let segs = whole_count(get_num_any(1, &["segs", "segments"], Some(32.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "revolve", "segs", segs, 3, 128);
+                if let Some(w) = sculta_core::primitives::revolve_fill_warning(&prof) {
+                    self.scene.push_warning(w);
+                }
                 sculta_core::primitives::make_revolve(&prof, segs, op_id).map_err(|e| format!("{ctx}: {e}"))?
             }
             "arc_tube" => {

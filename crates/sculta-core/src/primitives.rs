@@ -323,8 +323,112 @@ pub fn make_torus(major_r: f64, minor_r: f64, major_segs: usize, minor_segs: usi
     m
 }
 
+/// Warning for a `revolve` profile that never reaches the axis but is filled to it anyway (#535):
+/// an open profile of three or more points, all at r > 0, that reads as a closed outline (joining
+/// its last point straight back to the first gives a simple polygon, as for the four corners of a
+/// ring's cross-section) and whose ends span its whole height. `make_revolve` joins such a profile
+/// to the axis at both ends, so the result is a solid body, not a ring. Not warned: two-point
+/// profiles (`[(r, 0), (r, h)]`, a cylinder), stepped profiles whose straight closing would cross
+/// them, and profiles whose ends span only part of the height (a cup floor).
+pub fn revolve_fill_warning(profile: &[(f64, f64)]) -> Option<String> {
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    for &(r, z) in profile {
+        if pts
+            .last()
+            .is_some_and(|&(pr, pz): &(f64, f64)| (pr - r).hypot(pz - z) < 1e-9)
+        {
+            continue;
+        }
+        pts.push((r, z));
+    }
+    let (first, last) = (*pts.first()?, *pts.last()?);
+    let closed = (first.0 - last.0).hypot(first.1 - last.1) < 1e-7;
+    if closed
+        || pts.len() < 3
+        || pts
+            .iter()
+            .any(|p| !p.0.is_finite() || !p.1.is_finite() || p.0 <= 1e-7)
+        || !is_simple_polygon(&pts)
+    {
+        return None;
+    }
+    // Joining both ends to the axis fills the centre between their two heights. That is how a
+    // cup gets its floor (a short span); over the profile's whole height nothing of the hollow
+    // centre is left, which a profile drawn as a closed outline never means.
+    let (lo, hi) = pts.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| {
+        (lo.min(p.1), hi.max(p.1))
+    });
+    if (last.1 - first.1).abs() < (hi - lo) * (1.0 - 1e-9) {
+        return None;
+    }
+    Some(format!(
+        "revolve: the profile never reaches r=0, so both ends were joined to the axis and the \
+         centre is filled over its whole height; for a ring with a hollow centre, end the profile \
+         on its first point ({}, {})",
+        first.0, first.1
+    ))
+}
+
+/// Whether the polygon through `pts`, closed from the last point back to the first, has a
+/// non-zero area and no two edges that cross, touch or overlap (other than neighbours sharing
+/// their corner). A stepped profile such as `[(40,0),(40,10),(32,10),...,(16,40)]` fails this,
+/// because the straight closing edge cuts across its steps, so it is meant to close via the axis.
+fn is_simple_polygon(pts: &[(f64, f64)]) -> bool {
+    let n = pts.len();
+    let area2: f64 = (0..n)
+        .map(|i| {
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            a.0 * b.1 - b.0 * a.1
+        })
+        .sum();
+    let scale = pts
+        .iter()
+        .fold(0.0f64, |m, p| m.max(p.0.abs()).max(p.1.abs()))
+        .max(1e-12);
+    if area2.abs() <= 1e-12 * scale * scale {
+        return false;
+    }
+    let orient = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| {
+        (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+    };
+    let eps = 1e-12 * scale * scale;
+    let on_seg = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| {
+        c.0 >= a.0.min(b.0) - 1e-12 * scale
+            && c.0 <= a.0.max(b.0) + 1e-12 * scale
+            && c.1 >= a.1.min(b.1) - 1e-12 * scale
+            && c.1 <= a.1.max(b.1) + 1e-12 * scale
+    };
+    let meet = |p1: (f64, f64), p2: (f64, f64), q1: (f64, f64), q2: (f64, f64)| {
+        let (d1, d2) = (orient(q1, q2, p1), orient(q1, q2, p2));
+        let (d3, d4) = (orient(p1, p2, q1), orient(p1, p2, q2));
+        if ((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps))
+            && ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps))
+        {
+            return true;
+        }
+        (d1.abs() <= eps && on_seg(q1, q2, p1))
+            || (d2.abs() <= eps && on_seg(q1, q2, p2))
+            || (d3.abs() <= eps && on_seg(p1, p2, q1))
+            || (d4.abs() <= eps && on_seg(p1, p2, q2))
+    };
+    for i in 0..n {
+        for j in i + 1..n {
+            // Neighbouring edges share a corner by construction.
+            if j == i + 1 || (i == 0 && j == n - 1) {
+                continue;
+            }
+            if meet(pts[i], pts[(i + 1) % n], pts[j], pts[(j + 1) % n]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Revolve a 2D (radius, z) profile around the Z axis to form a watertight solid of revolution.
 /// If the first or last point has radius > 0, it is automatically closed to the Z axis at that Z.
+/// A profile that ends on its first point is a closed loop and is revolved as it is, so a loop
+/// that stays off the axis gives a ring (see `revolve_fill_warning`).
 pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<PolyMesh, String> {
     if profile.len() < 2 {
         return Err("revolve profile requires at least 2 (r, z) points".into());

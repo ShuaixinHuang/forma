@@ -807,6 +807,63 @@ fn seeded_plates_with_many_holes_stay_watertight() {
 }
 
 
+#[test]
+fn bisect_preserves_the_open_boundary_of_a_missing_face() {
+    use sculta_core::primitives::make_box;
+    use sculta_core::remesh::bisect_mesh;
+
+    let mut solid = make_box(2.0, 2.0, 2.0, 1);
+    solid.add_certificates(false, true);
+    let mut open = solid.clone();
+    // Removing a face must invalidate any certificate on the original box.
+    open.faces.retain(|face| !face.has_tag("top"));
+    assert_eq!(MeshInvariants::compute(&open).boundary_edges, 4);
+    assert!(!open.manifold_certified());
+
+    for clear_inner in [false, true] {
+        let clipped = bisect_mesh(&open, Vec3::X, 0.0, clear_inner, 2).expect("bisect cube");
+        let inv = MeshInvariants::compute(&clipped);
+        assert!(inv.boundary_edges > 0 && !inv.watertight, "{inv:?}");
+        assert_eq!(inv.non_manifold_edges, 0);
+        assert!(inv.consistent_winding);
+        assert!((inv.surface_area - 10.0).abs() < 1e-9, "{inv:?}");
+        assert!(clipped.faces.iter().all(|face| !face.has_tag("bisect_cap")));
+        if clear_inner {
+            assert_eq!(clipped.aabb().min.x, 0.0);
+        } else {
+            assert_eq!(clipped.aabb().max.x, 0.0);
+        }
+
+        let capped = bisect_mesh(&solid, Vec3::X, 0.0, clear_inner, 2).expect("bisect cube");
+        let inv = MeshInvariants::compute(&capped);
+        assert!(inv.watertight && inv.boundary_edges == 0, "{inv:?}");
+        assert!((inv.volume - 4.0).abs() < 1e-9, "{inv:?}");
+        let cap_faces: Vec<_> = capped
+            .faces
+            .iter()
+            .filter(|face| face.has_tag("bisect_cap"))
+            .collect();
+        assert!(!cap_faces.is_empty());
+        assert!(cap_faces
+            .iter()
+            .flat_map(|face| &face.verts)
+            .all(|&vi| capped.verts[vi].x == 0.0));
+    }
+
+    // The upper half keeps the entire rim. Neither end should be capped.
+    let upper = bisect_mesh(&open, Vec3::Z, 0.0, true, 2).expect("retain opening");
+    let inv = MeshInvariants::compute(&upper);
+    assert!(inv.boundary_edges > 0 && !inv.watertight);
+    assert!((inv.surface_area - 8.0).abs() < 1e-9);
+    assert!(upper.faces.iter().all(|f| !f.has_tag("bisect_cap")));
+
+    // The lower half removes the entire original opening and can still be capped.
+    let capped = bisect_mesh(&open, Vec3::Z, 0.0, false, 2).expect("bisect cube");
+    let inv = MeshInvariants::compute(&capped);
+    assert!(inv.watertight && inv.boundary_edges == 0, "{inv:?}");
+    assert!((inv.volume - 4.0).abs() < 1e-9, "{inv:?}");
+}
+
 /// Two unit cubes as two GLB primitives: the first has no material, the second is red.
 fn mixed_material_glb() -> Vec<u8> {
     let faces: [[u16; 3]; 12] = [[0,2,1],[1,2,3],[4,5,6],[5,7,6],[0,1,4],[1,5,4],[2,6,3],[3,6,7],[0,4,2],[2,4,6],[1,3,5],[3,7,5]];

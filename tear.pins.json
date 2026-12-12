@@ -272,6 +272,12 @@
       "kind": "bug",
       "file": "tests/preview-pixels.tear.ts",
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAMEAAAAAKdZkRI"
+    },
+    {
+      "id": "translucent-order",
+      "kind": "bug",
+      "file": "tests/translucent-order.tear.ts",
+      "token": "tpbt1_VFBCVAEBOXzfkTRZYa0BAAEJAAAAAOzUn20"
     }
   ]
 }

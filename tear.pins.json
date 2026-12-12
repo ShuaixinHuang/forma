@@ -182,6 +182,12 @@
       "kind": "bug",
       "file": "tests/relief-band.tear.ts",
       "token": "tpbt1_VFBCVAEBrRWyGHg5Xm4BAAEDAAAAAPyzV_Y"
+    },
+    {
+      "id": "blend-errors",
+      "kind": "bug",
+      "file": "tests/blend-errors.tear.ts",
+      "token": "tpbt1_VFBCVAEBsxiADk5zZUMBAAADAAAAABeM6Pg"
     }
   ]
 }

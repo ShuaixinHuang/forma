@@ -948,6 +948,16 @@ section(flange, 0.0)
     "#!/usr/bin/env node\nconst m = process.argv.at(-1).match(/save_as_mainfile\\(filepath=(\".*\")\\)/);\nrequire(\"fs\").writeFileSync(JSON.parse(m[1]), \"BLEND\");\n",
     { mode: 0o755 }
   );
+  const fakeBrokenBlender = join(__dirname, "fixtures", "blender-python-error.sh");
+  const failedBlend = join(rootDir, "failed.blend");
+  const failedBlendRun = spawnSync(process.execPath, [join(ROOT, "bin", "sculta.mjs"), "eval", "--json", "--out", failedBlend], {
+    input: "p = box(1,1,1)\n",
+    env: { ...process.env, BLENDER_BIN: fakeBrokenBlender },
+    encoding: "utf-8",
+  });
+  assert.equal(failedBlendRun.status, 1, failedBlendRun.stdout);
+  assert.match(JSON.parse(failedBlendRun.stdout).error, /Simulated Blender Python exception/);
+  assert.equal(existsSync(failedBlend), false);
   const blendReqs = [
     { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "eval", arguments: { code: "r = box(1,1,1)" } } },
     { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "export", arguments: { path: rootDir + "/deep/../../newdir/b.blend" } } },

@@ -2,7 +2,7 @@
 //! operand partition space into at most 27 bounded cells. Classify their shared
 //! faces directly so welding triangle fragments cannot erase a thin overlap.
 
-use super::{split_touching_solids, Aabb, BoolOp, Face, PolyMesh, SurfaceRef, Vec3};
+use super::{split_touching_solids, Aabb, BoolOp, ColorSrc, Face, NormFrame, PolyMesh, SurfaceRef, Vec3};
 
 fn vertex(mesh: &mut PolyMesh, p: Vec3) -> usize {
     mesh.verts
@@ -11,9 +11,16 @@ fn vertex(mesh: &mut PolyMesh, p: Vec3) -> usize {
         .unwrap_or_else(|| mesh.add_vert(p))
 }
 
+fn recolor(face: &mut Face, verts: &[Vec3], src: Option<&ColorSrc>) {
+    face.colors.clear();
+    if let Some(src) = src {
+        face.colors.extend(face.verts.iter().map(|&vi| src.color_at(verts[vi])));
+    }
+}
+
 // A plane outside the other operand is never cut. Retain its original face
 // and insert only the edge points needed to match adjoining split faces.
-fn keep_face(out: &mut PolyMesh, source: &Face, verts: &[Vec3]) {
+fn keep_face(out: &mut PolyMesh, source: &Face, verts: &[Vec3], colors: Option<&ColorSrc>) {
     let mut face = source.clone();
     face.verts.clear();
     for i in 0..4 {
@@ -36,7 +43,7 @@ fn keep_face(out: &mut PolyMesh, source: &Face, verts: &[Vec3]) {
     }
     if face.verts.len() != 4 {
         face.uvs.clear();
-        face.colors.clear();
+        recolor(&mut face, &out.verts, colors);
     }
     out.faces.push(face);
 }
@@ -138,6 +145,12 @@ pub(super) fn combine(
     if op == BoolOp::Union && !bounds[0].overlaps(&bounds[1], 0.0) {
         return Some(out);
     }
+    // Cache the original triangles before splitting faces. A corner shared
+    // by two faces can have a different color on each side of the seam.
+    let colors: Vec<_> = (0..out.faces.len())
+        .filter_map(|fi| ColorSrc::from_face(&out, fi, &NormFrame::IDENTITY, fi as u32))
+        .collect();
+    let colors_for = |fi: usize| colors.iter().find(|src| src.tag_idx as usize == fi);
     let source = std::mem::take(&mut out.faces);
     let verts = std::mem::take(&mut out.verts);
     let mut uncut = Vec::new();
@@ -184,14 +197,14 @@ pub(super) fn combine(
                     if positive == filled(a1, b1) {
                         continue;
                     }
-                    let mut face = if a0 != a1 {
-                        source[faces[0][axis][a0 as usize]].clone()
+                    let index = if a0 != a1 {
+                        faces[0][axis][a0 as usize]
                     } else {
-                        source[a.faces.len() + faces[1][axis][b0 as usize]].clone()
+                        a.faces.len() + faces[1][axis][b0 as usize]
                     };
+                    let mut face = source[index].clone();
                     face.verts.clear();
                     face.uvs.clear();
-                    face.colors.clear();
                     for (s, t) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
                         let mut xyz = [0.0; 3];
                         xyz[axis] = p;
@@ -202,13 +215,14 @@ pub(super) fn combine(
                     if !positive {
                         face.verts.reverse();
                     }
+                    recolor(&mut face, &out.verts, colors_for(index));
                     out.faces.push(face);
                 }
             }
         }
     }
     for index in uncut {
-        keep_face(&mut out, &source[index], &verts);
+        keep_face(&mut out, &source[index], &verts, colors_for(index));
     }
     split_touching_solids(&mut out);
     Some(out)

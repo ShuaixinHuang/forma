@@ -38,6 +38,18 @@
       "kind": "bug",
       "file": "tests/near-contact.tear.ts",
       "token": "tpbt1_VFBCVAEBgBmvDXAwrpwCAAEDAAAAAAACAwAAAAABm_EO"
+    },
+    {
+      "id": "painted-boolean",
+      "kind": "bug",
+      "file": "tests/paint.tear.ts",
+      "token": "tpbt1_VFBCVAEBsxiADk5zZUMBAAIEAAAAAGR2Rn8"
+    },
+    {
+      "id": "disjoint-materials",
+      "kind": "bug",
+      "file": "tests/disjoint-materials.tear.ts",
+      "token": "tpbt1_VFBCVAEBsxiADk5zZUMBAAACAAAAAC-dh1Q"
     }
   ]
 }

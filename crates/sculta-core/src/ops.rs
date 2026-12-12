@@ -3583,6 +3583,9 @@ pub fn decimate_mesh(
         out.faces[fi].mat_id = mat_id;
         out.faces[fi].tags = tags;
     }
+    if let Some(field) = crate::spatial::CornerColorField::of(mesh) {
+        field.paint(&mut out);
+    }
     out.ensure_outward_winding();
     Ok(out)
 }

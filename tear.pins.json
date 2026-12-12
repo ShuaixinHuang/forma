@@ -212,6 +212,12 @@
       "kind": "bug",
       "file": "tests/solid-validation.tear.ts",
       "token": "tpbt1_VFBCVAEBfm-GeODiGm4BAAQIAAAAADfJCUQ"
+    },
+    {
+      "id": "name-only-material",
+      "kind": "bug",
+      "file": "tests/name-only-material.tear.ts",
+      "token": "tpbt1_VFBCVAEBsxiADk5zZUMBAAAFAAAAAIfriRA"
     }
   ]
 }

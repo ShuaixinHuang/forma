@@ -86,6 +86,17 @@ section(flange, 0.0)
 
   // Stateful session + tx checkpoint/rollback
   const engine = await loadSculta();
+  const materialSession = engine.createSession();
+  try {
+    materialSession.eval('a = box(1,1,1) | mat("wood", color=(1,0,0))');
+    const conflict = materialSession.eval('b = box(1,1,1,at=(2,0,0)) | mat("wood")', { strict: true });
+    assert.equal(conflict.warnings.filter(w => w.includes('mat("wood")')).length, 1);
+    const fixed = materialSession.eval('b = b | mat("wood", color=(1,0,0))');
+    assert.ok(!fixed.warnings.some(w => w.includes('mat("wood")')));
+  } finally {
+    materialSession.free();
+  }
+
   const booleanSession = engine.createSession();
   try {
     booleanSession.eval("base = box(2,2,2)");

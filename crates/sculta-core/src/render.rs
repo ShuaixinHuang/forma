@@ -13,6 +13,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+mod blend;
 mod camera;
 pub use camera::Camera;
 use camera::Frame;
@@ -755,10 +756,18 @@ mod look_at_camera_tests {
             }
             mesh.append_mesh(&part);
         }
+        assert_uniform_overlap(&mesh);
+        let bytes = crate::export::write_glb_bytes(&mesh, true).unwrap();
+        let reloaded = crate::import::read_glb_bytes(&bytes).unwrap();
+        assert!(reloaded.faces.iter().all(|f| f.verts.len() == 3));
+        assert_uniform_overlap(&reloaded);
+    }
+
+    fn assert_uniform_overlap(mesh: &PolyMesh) {
         let c = Camera { eye: [3.5, -5., 3.5], target: [0.25, 0., 0.], up: [0., 0., 1.],
             width: 400, height: 300, ortho_height: Some(2.6), fov_y_degrees: None };
-        render_camera_png_bytes(&mesh, &c).unwrap();
-        let frame = Frame::new(&c, &mesh).unwrap();
+        render_camera_png_bytes(mesh, &c).unwrap();
+        let frame = Frame::new(&c, mesh).unwrap();
         RENDER_POOL.with(|pool| {
             let fb = pool.borrow();
             // Colours at points spread over the overlap, kept away from its edges.
@@ -1002,7 +1011,7 @@ fn render_framebuffer(
     // Pre-extract indexed triangles with face + corner normals & base colors (avoids re-projecting shared verts per face)
     struct RenderTri {
         verts: [usize; 3],
-        face: usize,
+        blend_slot: usize,
         face_n: Vec3,
         corner_n: [Vec3; 3],
         is_smooth: bool,
@@ -1020,6 +1029,7 @@ fn render_framebuffer(
     };
 
     let mut tris: Vec<RenderTri> = Vec::with_capacity(mesh.faces.len() * 2);
+    let mut translucent_faces = Vec::new();
     let mut face_normals: Vec<Vec3> = Vec::with_capacity(mesh.faces.len());
     let mut edge_runs: Vec<(u64, u32)> = Vec::with_capacity(mesh.faces.len() * 4);
     for (fi, f) in mesh.faces.iter().enumerate() {
@@ -1080,6 +1090,10 @@ fn render_framebuffer(
         if n.len_sq() <= 1e-18 {
             continue;
         }
+        let blend_slot = translucent_faces.len();
+        if is_trans {
+            translucent_faces.push(fi);
+        }
         // Keep the original corner index for each attribute, even when a vertex is reused.
         if has_colors || corner_normals.is_some() {
             let normals = corner_normals.as_ref().map(|(all, offsets)| {
@@ -1092,7 +1106,7 @@ fn render_framebuffer(
                     || (n0 - n).len_sq() > 1e-6;
                 tris.push(RenderTri {
                     verts: corners.map(|i| f.verts[i]),
-                    face: fi,
+                    blend_slot,
                     face_n: n,
                     corner_n: [n0, n1, n2],
                     is_smooth,
@@ -1106,7 +1120,7 @@ fn render_framebuffer(
             for tri in mesh.triangulate_face(fi) {
                 tris.push(RenderTri {
                     verts: tri,
-                    face: fi,
+                    blend_slot,
                     face_n: n,
                     corner_n: [n, n, n],
                     is_smooth: false,
@@ -1118,6 +1132,8 @@ fn render_framebuffer(
             }
         }
     }
+
+    let blend_faces = blend::prepare(mesh, &face_normals, &translucent_faces);
 
     // Collect crisp feature edges (respecting smooth_angle_deg so smooth curved surfaces stay clean)
     edge_runs.sort_unstable_by_key(|&(k, _)| k);
@@ -1193,7 +1209,8 @@ fn render_framebuffer(
             let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
             let fill_dir = (-cam.right * 0.6 + cam.up * 0.3 - cam.fwd * 0.5).normalized();
 
-            let mut translucent_indices: Vec<(f32, usize, bool)> = Vec::new();
+            let depths = blend::depths(mesh, &blend_faces, &proj_verts);
+            let mut translucent_indices = Vec::new();
             for (ti, t) in tris.iter().enumerate() {
                 // Backface cull on outward-wound solids unless double_sided (cam.fwd points into scene)
                 let view_dir = match frame {
@@ -1205,18 +1222,8 @@ fn render_framebuffer(
                     continue;
                 }
                 if t.alpha < 0.995 {
-                    // A single depth keeps overlapping faces from changing blend order
-                    // along their internal diagonals. Triangles are emitted face by face,
-                    // so only the first visible triangle needs to walk the polygon.
-                    let face_z = match translucent_indices.last() {
-                        Some(&(z, prev, _)) if tris[prev].face == t.face => z,
-                        _ => {
-                            let verts = &mesh.faces[t.face].verts;
-                            let sum = verts.iter().map(|&v| f64::from(proj_verts[v][2])).sum::<f64>();
-                            (sum / verts.len() as f64) as f32
-                        }
-                    };
-                    translucent_indices.push((face_z, ti, back_facing));
+                    let group = blend_faces[t.blend_slot].group;
+                    translucent_indices.push((depths[group] as f32, group, ti, back_facing));
                     continue;
                 }
                 let p0 = proj_verts[t.verts[0]];
@@ -1278,10 +1285,10 @@ fn render_framebuffer(
             // Back-to-front alpha-blended translucent pass (tested against opaque zbuf)
             if !translucent_indices.is_empty() {
                 translucent_indices.sort_unstable_by(|a, b| {
-                    // Keep submission order when two faces have the same depth.
-                    b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                    // Keep each patch together even when several share a depth.
+                    b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2))
                 });
-                for &(_, ti, back_facing) in &translucent_indices {
+                for &(_, _, ti, back_facing) in &translucent_indices {
                     let t = &tris[ti];
                     let flip = if back_facing { -1.0 } else { 1.0 };
                     let p0 = proj_verts[t.verts[0]];

@@ -330,6 +330,13 @@ impl Val {
             _ => Err(format!("{ctx}: expected mesh")),
         }
     }
+    fn contains_mesh(&self) -> bool {
+        match self {
+            Val::Mesh(_) => true,
+            Val::List(items) => items.iter().any(Self::contains_mesh),
+            _ => false,
+        }
+    }
 }
 
 const MAX_PARSE_DEPTH: usize = 128;
@@ -1236,23 +1243,12 @@ impl<'a> Parser<'a> {
                                     .set_part_group(&name, grp)
                                     .map_err(|e| self.map_scene_err(&ctx, e))?;
                             }
-                            for consumed in std::mem::take(&mut self.consumed_reads) {
-                                if consumed != name {
-                                    self.scene.mark_consumed_operand(&consumed);
-                                }
-                            }
-                            let dst_bb = self.scene.get_part(&name).ok().map(|p| p.aabb());
-                            for refined in std::mem::take(&mut self.refined_reads) {
-                                if refined != name {
-                                    if let (Some(dbb), Ok(src)) =
-                                        (dst_bb, self.scene.get_part(&refined))
-                                    {
-                                        if dbb.is_valid() && src.aabb().overlaps(&dbb, 0.0) {
-                                            self.scene.mark_consumed_operand(&refined);
-                                        }
-                                    }
-                                }
-                            }
+                            crate::bare_expr::mark_provenance(
+                                self.scene,
+                                &name,
+                                std::mem::take(&mut self.consumed_reads),
+                                std::mem::take(&mut self.refined_reads),
+                            );
                             // Keep Parser::vars synced with the winding-corrected mesh stored in Scene.
                             Val::Mesh(Arc::clone(
                                 self.scene
@@ -1280,32 +1276,42 @@ impl<'a> Parser<'a> {
                 return Ok(());
             }
         }
+        let expr_start = self.pos;
         let (val, val_certs) = self.parse_pipe_certified()?;
-        let pending_consumed = std::mem::take(&mut self.consumed_reads);
-        let pending_refined = std::mem::take(&mut self.refined_reads);
-        // If a standalone expression evaluates to a mesh and scene has no parts yet, keep it as "result"
-        if let Val::Mesh(m) = val {
-            if self.scene.part_names().is_empty() {
+        match val {
+            // A single standalone mesh in an empty scene is the implicit result.
+            Val::Mesh(m) if self.scene.last_part_name().is_none() => {
                 let ctx = format!("line {stmt_line}");
                 self.scene
                     .set_part_certified("result", Arc::unwrap_or_clone(m), val_certs)
                     .map_err(|e| self.map_scene_err(&ctx, e))?;
-                for consumed in pending_consumed {
-                    if consumed != "result" {
-                        self.scene.mark_consumed_operand(&consumed);
-                    }
-                }
-                let dst_bb = self.scene.get_part("result").ok().map(|p| p.aabb());
-                for refined in pending_refined {
-                    if refined != "result" {
-                        if let (Some(dbb), Ok(src)) = (dst_bb, self.scene.get_part(&refined)) {
-                            if dbb.is_valid() && src.aabb().overlaps(&dbb, 0.0) {
-                                self.scene.mark_consumed_operand(&refined);
-                            }
-                        }
-                    }
-                }
+                crate::bare_expr::mark_provenance(
+                    self.scene,
+                    "result",
+                    std::mem::take(&mut self.consumed_reads),
+                    std::mem::take(&mut self.refined_reads),
+                );
             }
+            Val::Mesh(_) => {
+                let head = match &self.toks[expr_start..self.pos] {
+                    // Reading an existing part does not create geometry.
+                    [(Tok::Ident(id), _)] if self.scene.get_part(id).is_ok() => return Ok(()),
+                    [(Tok::Ident(id), _), (Tok::Pipe, _), (Tok::Ident(op), _), rest @ ..]
+                        if !id.starts_with('_') =>
+                    {
+                        let chained = rest.iter().any(|(t, _)| matches!(t, Tok::Pipe));
+                        Some((id.as_str(), op.as_str(), chained))
+                    }
+                    _ => None,
+                };
+                return Err(crate::bare_expr::discarded_expr_error(stmt_line, head));
+            }
+            Val::List(items) if items.iter().any(Val::contains_mesh) => {
+                return Err(format!(
+                    "line {stmt_line}: standalone mesh list would be discarded. Assign it to a variable or combine it with 'part = union([...])'."
+                ));
+            }
+            _ => {}
         }
         Ok(())
     }

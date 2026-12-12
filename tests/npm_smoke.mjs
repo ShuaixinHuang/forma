@@ -86,6 +86,16 @@ section(flange, 0.0)
 
   // Stateful session + tx checkpoint/rollback
   const engine = await loadSculta();
+  const plateSession = engine.createSession();
+  try {
+    plateSession.eval("plate = box(4,4,2)");
+    assert.throws(() => plateSession.eval("plate | cut(box(1,1,4))"), /plate = plate \| cut/);
+    assert.equal(plateSession.inspect().parts.plate.volume, 32);
+    assert.equal(plateSession.eval("plate = plate | cut(box(1,1,4))").parts.plate.volume, 30);
+  } finally {
+    plateSession.free();
+  }
+
   const materialSession = engine.createSession();
   try {
     materialSession.eval('a = box(1,1,1) | mat("wood", color=(1,0,0))');

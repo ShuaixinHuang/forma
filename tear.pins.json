@@ -278,6 +278,18 @@
       "kind": "bug",
       "file": "tests/translucent-order.tear.ts",
       "token": "tpbt1_VFBCVAEBOXzfkTRZYa0BAAEJAAAAAOzUn20"
+    },
+    {
+      "id": "shell-wall",
+      "kind": "bug",
+      "file": "tests/shell-wall.tear.ts",
+      "token": "tpbt1_VFBCVAEBH1OMI09droQBAAIHAAAAAMlMlAQ"
+    },
+    {
+      "id": "solidify-wall",
+      "kind": "bug",
+      "file": "tests/shell-wall.tear.ts",
+      "token": "tpbt1_VFBCVAEBx32qYJzE-7wBAAQHAAAAAGRhZMM"
     }
   ]
 }

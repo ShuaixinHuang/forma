@@ -194,6 +194,12 @@
       "kind": "bug",
       "file": "tests/blend-errors.tear.ts",
       "token": "tpbt1_VFBCVAEBsxiADk5zZUMBAAADAAAAABeM6Pg"
+    },
+    {
+      "id": "boolean-approximate",
+      "kind": "bug",
+      "file": "tests/boolean-approximate.tear.ts",
+      "token": "tpbt1_VFBCVAEBsxiADk5zZUMBAAEDAAAAAPi8g-E"
     }
   ]
 }

@@ -86,6 +86,27 @@ section(flange, 0.0)
 
   // Stateful session + tx checkpoint/rollback
   const engine = await loadSculta();
+  const booleanSession = engine.createSession();
+  try {
+    booleanSession.eval("base = box(2,2,2)");
+    booleanSession.tx("checkpoint", "clean");
+    const shifted = booleanSession.eval(
+      "p = base | add(box(1,1,1) | rot(0,0,0.0000001), at=(1.499999,1,1.5))", { strict: true }
+    );
+    assert.equal(shifted.boolean_approximate, true);
+    assert.match(shifted.text, /SCULTA_BOOLEAN_APPROXIMATE/);
+    for (const data of [booleanSession.exportBytes("glb"), booleanSession.exportSceneBytes("glb")]) {
+      const glb = Buffer.from(data);
+      const doc = JSON.parse(glb.toString("utf8", 20, 20 + glb.readUInt32LE(12)));
+      assert.equal(doc.asset.extras.boolean_approximate, true);
+    }
+    booleanSession.tx("rollback", "clean");
+    const exact = booleanSession.eval("p = base | add(box(1,1,1), at=(1.5,1.5,1.5))");
+    assert.equal(exact.boolean_approximate, false);
+    assert.doesNotMatch(exact.text, /SCULTA_BOOLEAN_APPROXIMATE/);
+  } finally {
+    booleanSession.free();
+  }
   const preview = engine.createSession();
   try {
     preview.eval("p = box(1,2,3)");

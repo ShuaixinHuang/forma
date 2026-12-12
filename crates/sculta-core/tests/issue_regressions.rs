@@ -1063,3 +1063,33 @@ fn issue_398_loft_preserves_profile_corners() {
         assert!(mixed.verts.iter().any(|v| (v.x - x).abs() < 1e-9 && (v.y - y).abs() < 1e-9 && (v.z - 5.0).abs() < 1e-9));
     }
 }
+
+#[test]
+fn obj_and_stl_weld_coincident_vertices_without_losing_small_triangles() {
+    use sculta_core::import::{read_obj_bytes, read_stl_bytes};
+
+    let obj = b"v 0 0 0\nv 0.000001 0 0\nv 0 1 0\nf 1 2 3\n";
+    let stl = b"solid micro\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 0.000001 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid micro\n";
+    for mesh in [read_obj_bytes(obj).unwrap(), read_stl_bytes(stl).unwrap()] {
+        assert_eq!(mesh.verts.len(), 3);
+        assert_eq!(mesh.faces.len(), 1);
+    }
+
+    let mut binary = vec![0u8; 80];
+    binary.extend_from_slice(&2u32.to_le_bytes());
+    for triangle in [
+        [[0.0f32, 0.0, 0.0], [1e-6, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        [[-0.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [-1e-6, 0.0, 0.0]],
+    ] {
+        binary.extend_from_slice(&[0; 12]);
+        for point in triangle {
+            for coord in point {
+                binary.extend_from_slice(&coord.to_le_bytes());
+            }
+        }
+        binary.extend_from_slice(&[0; 2]);
+    }
+    let mesh = read_stl_bytes(&binary).unwrap();
+    assert_eq!(mesh.verts.len(), 4);
+    assert_eq!(mesh.faces.len(), 2);
+}

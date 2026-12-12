@@ -92,6 +92,18 @@
       "kind": "bug",
       "file": "tests/half-bevel.tear.ts",
       "token": "tpbt1_VFBCVAEB1vbgYTnIFL8BAAIDAAAAAE_GPwY"
+    },
+    {
+      "id": "mcp-export-receipts",
+      "kind": "bug",
+      "file": "tests/mcp-export.tear.ts",
+      "token": "tpbt1_VFBCVAEBAAAAAAAAAAEBAAIDAAAAACoIZUU"
+    },
+    {
+      "id": "mcp-validate-before-edit",
+      "kind": "bug",
+      "file": "tests/mcp-export.tear.ts",
+      "token": "tpbt1_VFBCVAEBAAAAAAAAAAEBAAADAAAAAPGExYY"
     }
   ]
 }

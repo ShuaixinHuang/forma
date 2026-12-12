@@ -455,9 +455,15 @@ async function handleToolCall(engine, session, name, args) {
       const lines = [];
       const pngs = [];
       for (const p of paths) {
-        const [msg, pngBytes] = await exportSinglePath(session, p, { part, isScene, size, view });
-        lines.push(msg);
-        if (pngBytes) pngs.push(pngBytes);
+        try {
+          const [msg, pngBytes] = await exportSinglePath(session, p, { part, isScene, size, view });
+          lines.push(msg);
+          if (pngBytes) pngs.push(pngBytes);
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          lines.push(`ERR: export '${p}' failed: ${detail}`);
+          return [true, lines.join("\n"), []];
+        }
       }
       const note = multiPartSingleExportNote(session, part, isScene);
       if (note) lines.push(note);

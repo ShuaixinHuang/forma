@@ -242,6 +242,12 @@
       "kind": "bug",
       "file": "tests/glb-strips.tear.ts",
       "token": "tpbt1_VFBCVAEBAxkeFdZKI4UBAAAEAAAAAFa0KM8"
+    },
+    {
+      "id": "bisect-boundaries",
+      "kind": "bug",
+      "file": "tests/bisect-boundaries.tear.ts",
+      "token": "tpbt1_VFBCVAEBAxkeFdZKI4UBAAAIAAAAAHOWne4"
     }
   ]
 }

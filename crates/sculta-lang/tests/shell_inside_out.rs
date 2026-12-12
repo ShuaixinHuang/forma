@@ -2,8 +2,8 @@
 //! out mirrored: the shell looked closed, passed the self-intersection check, and the next
 //! boolean on it failed. shell() now reports it.
 
-use forma_core::Scene;
-use forma_lang::{eval_script, Dialect};
+use sculta_core::Scene;
+use sculta_lang::{eval_script, Dialect};
 
 #[test]
 fn shell_reports_an_inside_out_inner_wall() {

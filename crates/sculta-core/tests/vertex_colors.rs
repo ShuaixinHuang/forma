@@ -254,6 +254,24 @@ fn booleans_keep_and_interpolate_vertex_colors() {
 }
 
 #[test]
+fn box_booleans_interpolate_split_faces_and_inserted_edge_corners() {
+    let painted = op_vcolor(
+        &make_box(2.0, 2.0, 2.0, 1),
+        &VColorParams { low: Some(LOW), high: Some(HIGH), axis: 2, ..Default::default() },
+    ).expect("gradient vcolor");
+    let mut tool = make_box(1.0, 1.0, 1.0, 2);
+    tool.translate(Vec3::new(1.0, 0.0, 0.0));
+    for op in [BoolOp::Union, BoolOp::Difference, BoolOp::Intersect] {
+        let out = boolean_op(&painted, &tool, op, Some("box"), 3).expect("box boolean");
+        let (colored, plain) = check_gradient(&out, Vec3::ZERO, "bool:box", 1e-6);
+        assert!(colored > 0 && plain > 0);
+        if op != BoolOp::Intersect {
+            assert!(out.faces.iter().any(|f| f.colors.len() > 4), "expected extra edge corners");
+        }
+    }
+}
+
+#[test]
 fn a_painted_tool_keeps_its_own_colors_through_a_boolean() {
     let (at_a, at_b) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.2));
     let res = boolean_op(&painted_sphere(at_a), &painted_sphere(at_b), BoolOp::Union, Some("top"), 3)
@@ -288,7 +306,7 @@ fn coplanar_faces_of_two_painted_parts_keep_their_own_colors() {
     let b = paint(&b, blue);
     let res = boolean_op(&a, &b, BoolOp::Union, Some("b"), 3).expect("union");
     let inside = |p: Vec3, c: Vec3| (p.x - c.x).abs() <= 1.0 + 1e-9 && (p.y - c.y).abs() <= 1.0 + 1e-9;
-    let mut top = 0;
+    let mut top = [false; 2];
     for f in &res.faces {
         assert_eq!(f.colors.len(), f.verts.len(), "every face of two painted parts keeps colors");
         let is_red = f.colors.iter().all(|c| *c == red);
@@ -298,9 +316,11 @@ fn coplanar_faces_of_two_painted_parts_keep_their_own_colors() {
             let p = res.verts[vi];
             assert!(inside(p, center), "a {} face reaches {p:?}, outside its own part", if is_red { "red" } else { "blue" });
         }
-        top += usize::from(f.verts.iter().all(|&vi| (res.verts[vi].z - 0.5).abs() < 1e-9));
+        if f.verts.iter().all(|&vi| (res.verts[vi].z - 0.5).abs() < 1e-9) {
+            top[usize::from(is_red)] = true;
+        }
     }
-    assert!(top > 2, "the top is made of faces from both parts");
+    assert_eq!(top, [true, true], "the top contains both colors");
 }
 
 #[test]

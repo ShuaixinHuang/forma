@@ -104,6 +104,18 @@
       "kind": "bug",
       "file": "tests/mcp-export.tear.ts",
       "token": "tpbt1_VFBCVAEBAAAAAAAAAAEBAAADAAAAAPGExYY"
+    },
+    {
+      "id": "fine-import",
+      "kind": "bug",
+      "file": "tests/fine-import.tear.ts",
+      "token": "tpbt1_VFBCVAEBsxiADk5zZUMBAAADAAAAABeM6Pg"
+    },
+    {
+      "id": "inspect-glb-parts",
+      "kind": "bug",
+      "file": "tests/native/inspect.tear.ts",
+      "token": "tpbt1_VFBCVAEBsxiADk5zZUMBAAAEAAAAAL_65rw"
     }
   ]
 }

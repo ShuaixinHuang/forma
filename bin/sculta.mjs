@@ -248,9 +248,10 @@ async function main() {
     const totalObjs = partCount + (instMatch ? Number.parseInt(instMatch[1], 10) : 0);
     const wroteAny = outPaths.length > 0 || Boolean(renderPath || drawPath);
     if (!exportScene && wroteAny && totalObjs > 1) {
-      process.stderr.write(
-        `NOTE: scene has ${totalObjs} objects, but exported/rendered only the last part because --scene was not set. Pass --scene to export/render all ${totalObjs} objects together.\n`
-      );
+      const note = `scene has ${totalObjs} objects, but exported/rendered only the last part because --scene was not set. Pass --scene to export/render all ${totalObjs} objects together.`;
+      process.stderr.write(`NOTE: ${note}\n`);
+      // A caller that reads only the JSON on stdout must see it too.
+      if (asJson) (obs.warnings ??= []).push(note);
     }
     if (exportScene && wroteAny) {
       const helpers = session.syncStatus().consumed_helpers;
@@ -285,6 +286,7 @@ async function main() {
     const lintRep = critique ? session.lint({ includeRawBox }) : null;
     if (isLintCmd) {
       if (asJson) {
+        if (obs.warnings?.length) lintRep.warnings = obs.warnings;
         process.stdout.write(JSON.stringify(lintRep) + "\n");
       } else {
         process.stdout.write((lintRep.text ?? "") + "\n");

@@ -418,6 +418,20 @@ section(flange, 0.0)
   }
   assert.equal(strictFailCode, 3, "strict invariant violation must exit with code 3");
 
+  // A JSON caller should learn when only the last part was written, even with several outputs.
+  for (const command of ["eval", "lint"]) {
+    for (const scene of [false, true]) {
+      const result = spawnSync(process.execPath, [
+        cli, command, "--json", ...(scene ? ["--scene"] : []),
+        "--out", join(tmp, "parts.glb"), "-o", join(tmp, "parts.stl"), "-",
+      ], { input: "a = box(1,1,1)\nb = box(1,1,1, at=(3,0,0))\n", encoding: "utf-8" });
+      assert.equal(result.status, 0, result.stderr);
+      const warnings = JSON.parse(result.stdout).warnings ?? [];
+      assert.equal(warnings.length, scene ? 0 : 1, result.stdout);
+      if (!scene) assert.match(warnings[0], /only the last part.*--scene/);
+    }
+  }
+
   const strictJson = spawnSync(process.execPath, [cli, "eval", "--strict", "--json", "-"], {
     input: "a = torus(0.5, 1)\n", encoding: "utf-8",
   });

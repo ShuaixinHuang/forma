@@ -56,6 +56,18 @@
       "kind": "bug",
       "file": "tests/decimate.tear.ts",
       "token": "tpbt1_VFBCVAEBsxiADk5zZUMBAAIEAAAAAGR2Rn8"
+    },
+    {
+      "id": "glb-groups",
+      "kind": "bug",
+      "file": "tests/glb-groups.tear.ts",
+      "token": "tpbt1_VFBCVAEBsxiADk5zZUMBAAIDAAAAAMwASDs"
+    },
+    {
+      "id": "instance-names",
+      "kind": "bug",
+      "file": "tests/instance-names.tear.ts",
+      "token": "tpbt1_VFBCVAEBsxiADk5zZUMCAAADAAAAAAABAwAAAACYQLBg"
     }
   ]
 }

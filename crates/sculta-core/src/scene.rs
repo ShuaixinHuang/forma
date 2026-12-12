@@ -430,16 +430,30 @@ impl Scene {
         path_or_key: &str,
         yup: Option<bool>,
     ) -> Result<Vec<(String, PolyMesh)>, String> {
+        Ok(self
+            .load_glb_parts_with_groups(path_or_key, yup)?
+            .into_iter()
+            .map(|(name, _, mesh)| (name, mesh))
+            .collect())
+    }
+
+    /// Like [`Scene::load_glb_parts`], plus each part's group path from its ancestor nodes
+    /// (see [`crate::import::read_glb_parts_with_groups`]).
+    pub fn load_glb_parts_with_groups(
+        &self,
+        path_or_key: &str,
+        yup: Option<bool>,
+    ) -> Result<Vec<(String, String, PolyMesh)>, String> {
         let mut parts = if let Some(bytes) = self.assets.get(path_or_key) {
-            crate::import::read_glb_parts(bytes, yup)?
+            crate::import::read_glb_parts_with_groups(bytes, yup)?
         } else {
             let path = self.resolve_import_path(path_or_key)?;
             // Use the same bounded file read as single-part imports.
-            crate::import::read_glb_parts_file(&path, yup)?
+            crate::import::read_glb_parts_with_groups_file(&path, yup)?
         };
         let scale = 1.0 / self.unit.meters_per_unit();
         if scale != 1.0 {
-            for (_, mesh) in &mut parts {
+            for (_, _, mesh) in &mut parts {
                 mesh.scale(Vec3::new(scale, scale, scale));
             }
         }
@@ -1195,6 +1209,19 @@ impl Scene {
         Arc::ptr_eq(&cp.mesh, arc).then_some(cp.certs)
     }
 
+    /// The instance set that already exports a node called `name`: a one-member set is
+    /// named `set`, a larger one `set_0`, `set_1`, ...
+    fn instance_set_with_node<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        if self.instances.get(name).is_some_and(|members| members.len() == 1) {
+            return Some(name);
+        }
+        let (set, index) = name.rsplit_once('_')?;
+        let index: usize = index.parse().ok()?;
+        let (set, members) = self.instances.get_key_value(set)?;
+        // Parsing the suffix narrows the search, but peg_00 is distinct from peg_0.
+        (members.get(index)?.name == name).then_some(set.as_str())
+    }
+
     pub fn set_part(&mut self, name: impl Into<String>, mesh: PolyMesh) -> Result<MeshInvariants, SceneError> {
         self.set_part_certified(name, mesh, None)
     }
@@ -1209,6 +1236,12 @@ impl Scene {
         known_certs: Option<(bool, bool)>,
     ) -> Result<MeshInvariants, SceneError> {
         let name = name.into();
+        if let Some(set) = self.instance_set_with_node(&name) {
+            return Err(SceneError::OpFailed(format!(
+                "part '{name}' has the name of a node of instance set '{set}'. \
+                 Pick another part name or another inst(..., name=)"
+            )));
+        }
         if self.max_faces_per_part > 0 && mesh.faces.len() > self.max_faces_per_part {
             return Err(SceneError::OpFailed(format!(
                 "part '{name}' has {} faces, exceeding safety budget ({})",
@@ -1458,6 +1491,21 @@ impl Scene {
                 group: clean_group.clone(),
             })
             .collect();
+        // Check the actual generated names before replacing any existing set.
+        for member in &entries {
+            let node = &member.name;
+            if self.parts.contains_key(node) {
+                return Err(SceneError::OpFailed(format!(
+                    "inst '{name}' would export a node '{node}', which is already a part. \
+                     Pick another name= or rename the part"
+                )));
+            }
+            if let Some(owner) = self.instance_set_with_node(node).filter(|&owner| owner != name) {
+                return Err(SceneError::OpFailed(format!(
+                    "inst '{name}' would export a node '{node}' already in instance set '{owner}'"
+                )));
+            }
+        }
         self.instances.insert(name, entries);
         self.revision += 1;
         Ok(count)

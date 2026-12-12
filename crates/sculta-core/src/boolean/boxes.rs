@@ -1,8 +1,26 @@
-//! Boolean operations on two axis-aligned boxes. The six face planes of each
+//! Axis-aligned box recognition and Booleans. The six face planes of each
 //! operand partition space into at most 27 bounded cells. Classify their shared
 //! faces directly so welding triangle fragments cannot erase a thin overlap.
 
 use super::{split_touching_solids, Aabb, BoolOp, ColorSrc, Face, NormFrame, PolyMesh, SurfaceRef, Vec3};
+
+/// Both diagonals of a rectangular face have equal length. Starting each
+/// quad one corner later flips the triangulator's tie break without moving
+/// any plane or changing the winding or corner attributes.
+pub(super) fn alternate_diagonals(mesh: &PolyMesh) -> Option<PolyMesh> {
+    sides(mesh, mesh.aabb())?;
+    let mut alt = mesh.clone();
+    for face in &mut alt.faces {
+        face.verts.rotate_left(1);
+        if !face.uvs.is_empty() {
+            face.uvs.rotate_left(1);
+        }
+        if !face.colors.is_empty() {
+            face.colors.rotate_left(1);
+        }
+    }
+    Some(alt)
+}
 
 fn vertex(mesh: &mut PolyMesh, p: Vec3) -> usize {
     mesh.verts

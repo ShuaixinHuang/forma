@@ -5672,21 +5672,34 @@ fn boolean_op_unchecked_core(
         (PolyMesh::new(), usize::MAX)
     } else {
         let mut prep_a = make_global_prep(arrangement);
-        let global_exact = |prep_a: &mut PreparedCsgA| {
-            let (res, mut bad) = prep_a.run(b_ref, op, tag_str.as_deref(), op_id);
+        let global_exact = |prep_a: &mut PreparedCsgA, tool: &PolyMesh| {
+            let (res, mut bad) = prep_a.run(tool, op, tag_str.as_deref(), op_id);
             if bad == 0 && !res.faces.is_empty() {
                 // Edge counts miss pinched (bow-tie) vertices; those deserve the retries too.
                 bad = pinched_vertex_count(&res, None);
             }
             (res, bad)
         };
-        let (mut r, mut b0) = global_exact(&mut prep_a);
+        let (mut r, mut b0) = global_exact(&mut prep_a, b_ref);
         if b0 != 0 && arrangement {
             // The exact split hands what it cannot prove to the plane splitter triangle by
             // triangle; where the two meet badly, plane-split everything (and keep doing so for
             // the global retries below).
             prep_a.arrangement = false;
-            (r, b0) = global_exact(&mut prep_a);
+            (r, b0) = global_exact(&mut prep_a, b_ref);
+        }
+        // A relief edge can graze a box face's internal diagonal (#455).
+        // Retry that seam before perturbation moves the requested cut planes.
+        if b0 != 0 && op == BoolOp::Intersect {
+            if let Some(alt) = boxes::alternate_diagonals(b_ref) {
+                prep_a.arrangement = arrangement;
+                let (candidate, bad) = global_exact(&mut prep_a, &alt);
+                prep_a.arrangement = false;
+                if bad == 0 && !candidate.faces.is_empty() {
+                    r = candidate;
+                    b0 = 0;
+                }
+            }
         }
         if b0 == 0 && !r.faces.is_empty() {
             return Ok((

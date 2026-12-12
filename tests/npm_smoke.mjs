@@ -304,6 +304,17 @@ section(flange, 0.0)
     });
     assert.ok(statSync(p).size > 200, `CLI --scene export empty: ${p}`);
   }
+  for (const scene of [false, true]) {
+    const direct = join(tmp, scene ? "direct-scene.png" : "direct-part.png");
+    const rendered = join(tmp, scene ? "rendered-scene.png" : "rendered-part.png");
+    const flags = scene ? ["--scene"] : [];
+    execFileSync(process.execPath, [
+      cli, "eval", ...flags, "--out", direct, "--render", rendered, "--size", "128", "--view", "iso",
+    ], { input: multiCode, encoding: "utf-8" });
+    const image = readFileSync(direct);
+    assert.equal(image.readUInt32BE(16), 128);
+    assert.deepEqual(image, readFileSync(rendered));
+  }
   assert.deepEqual(sceneNodeNames(multiSceneGlb), ["base", "steam"]);
   const helpText = execFileSync(process.execPath, [cli, "--help"], { encoding: "utf-8" });
   assert.ok(helpText.includes("KEY OPTIONS:") && helpText.includes("--scene"), "CLI --help explains --scene");

@@ -259,7 +259,12 @@ async function main() {
 
     if (outPath) {
       const ext = extname(outPath).replace(/^\./, "").toLowerCase();
-      if (exportScene) {
+      if (ext === "png") {
+        const bytes = exportScene
+          ? session.exportScenePngBytes(renderSize, renderView)
+          : session.exportBytes("png", { size: renderSize, view: renderView });
+        await writeFile(outPath, bytes);
+      } else if (exportScene) {
         if (ext === "blend") {
           await writeBlendFromGlbBytes(session.exportSceneBytes("glb"), outPath);
         } else {

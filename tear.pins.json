@@ -218,6 +218,12 @@
       "kind": "bug",
       "file": "tests/name-only-material.tear.ts",
       "token": "tpbt1_VFBCVAEBsxiADk5zZUMBAAAFAAAAAIfriRA"
+    },
+    {
+      "id": "discarded-mesh",
+      "kind": "bug",
+      "file": "tests/discarded-mesh.tear.ts",
+      "token": "tpbt1_VFBCVAEBsxiADk5zZUMBAAAIAAAAAJrYU50"
     }
   ]
 }

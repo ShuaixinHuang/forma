@@ -433,7 +433,7 @@ section(flange, 0.0)
   // Issue #84: strict invariant violation exits with status 3 (while syntax error exits 1)
   let strictFailCode = 0;
   try {
-    execFileSync(process.execPath, [cli, "eval", "--strict", "-"], { input: "a = torus(0.5, 1)\n", stdio: "pipe" });
+    execFileSync(process.execPath, [cli, "eval", "--strict", "-"], { input: "a = revolve([(0.2, 0), (1, 0), (0.2, 1), (1, 1)])\n", stdio: "pipe" });
   } catch (err) {
     strictFailCode = err.status;
   }
@@ -454,7 +454,7 @@ section(flange, 0.0)
   }
 
   const strictJson = spawnSync(process.execPath, [cli, "eval", "--strict", "--json", "-"], {
-    input: "a = torus(0.5, 1)\n", encoding: "utf-8",
+    input: "a = revolve([(0.2, 0), (1, 0), (0.2, 1), (1, 1)])\n", encoding: "utf-8",
   });
   assert.equal(strictJson.status, 3, strictJson.stderr);
   const strictError = JSON.parse(strictJson.stdout);

@@ -1707,11 +1707,7 @@ impl Scene {
         min_s: usize,
         at: Vec3,
     ) -> Result<MeshInvariants, SceneError> {
-        if !major.is_finite() || !minor.is_finite() || major <= 1e-9 || minor <= 1e-9 {
-            return Err(SceneError::OpFailed(format!(
-                "torus requires positive major and minor radii (R={major}, r={minor})"
-            )));
-        }
+        primitives::validate_torus_radii(major, minor).map_err(SceneError::OpFailed)?;
         let op = self.next_op();
         let mut m = primitives::make_torus(major, minor, maj_s, min_s, op);
         m.translate(at);

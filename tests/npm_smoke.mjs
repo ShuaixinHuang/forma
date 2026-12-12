@@ -433,7 +433,7 @@ section(flange, 0.0)
   // Issue #84: strict invariant violation exits with status 3 (while syntax error exits 1)
   let strictFailCode = 0;
   try {
-    execFileSync(process.execPath, [cli, "eval", "--strict", "-"], { input: "a = torus(0.5, 1)\n", stdio: "pipe" });
+    execFileSync(process.execPath, [cli, "eval", "--strict", "-"], { input: "a = revolve([(0.2, 0), (1, 0), (0.2, 1), (1, 1)])\n", stdio: "pipe" });
   } catch (err) {
     strictFailCode = err.status;
   }
@@ -454,12 +454,26 @@ section(flange, 0.0)
   }
 
   const strictJson = spawnSync(process.execPath, [cli, "eval", "--strict", "--json", "-"], {
-    input: "a = torus(0.5, 1)\n", encoding: "utf-8",
+    input: "a = revolve([(0.2, 0), (1, 0), (0.2, 1), (1, 1)])\n", encoding: "utf-8",
   });
   assert.equal(strictJson.status, 3, strictJson.stderr);
   const strictError = JSON.parse(strictJson.stdout);
   assert.equal(strictError.ok, false);
   assert.match(strictError.error, /invariant violation/);
+
+  // Invalid dimensions fail before manifold checks, even in permissive mode.
+  for (const [dialect, input, diagnostic] of [
+    ["pipe", "p = torus(1,1)", /minor radius/],
+    ["compact", "new p tor 1 2", /minor radius/],
+    ["pipe", "p = box(1,1,1) | extrude(top,0)", /non-zero/],
+    ["compact", "new p box 1 1 1\next p top -0", /non-zero/],
+  ]) {
+    const result = spawnSync(process.execPath, [cli, "eval", "--no-strict", "--dialect", dialect, "--json", "-"], {
+      input, encoding: "utf-8",
+    });
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(JSON.parse(result.stdout).error, diagnostic);
+  }
 
   let syntaxErrCode = 0;
   try {

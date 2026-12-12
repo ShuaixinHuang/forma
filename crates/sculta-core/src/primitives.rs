@@ -263,9 +263,23 @@ pub fn make_sphere(radius: f64, u_segs: usize, v_segs: usize, op_id: u32) -> Pol
     m
 }
 
-/// Torus centered at origin lying in the XY plane.
+/// A solid ring needs a positive inner radius. With equal radii the tube
+/// pinches on the axis, and with a larger minor radius it intersects itself.
+pub fn validate_torus_radii(major: f64, minor: f64) -> Result<(), String> {
+    if !major.is_finite() || !minor.is_finite() || major <= 1e-9 || minor <= 1e-9 {
+        return Err(format!("torus requires positive major and minor radii (R={major}, r={minor})"));
+    }
+    if minor >= major {
+        return Err(format!(
+            "torus minor radius (r={minor}) must be less than the major radius (R={major})"
+        ));
+    }
+    Ok(())
+}
+
+/// Torus centered at the origin in the XY plane. Invalid radii yield an empty mesh.
 pub fn make_torus(major_r: f64, minor_r: f64, major_segs: usize, minor_segs: usize, op_id: u32) -> PolyMesh {
-    if !major_r.is_finite() || !minor_r.is_finite() || major_r <= 1e-9 || minor_r <= 1e-9 {
+    if validate_torus_radii(major_r, minor_r).is_err() {
         return PolyMesh::new();
     }
     let major_segs = major_segs.clamp(3, 96);

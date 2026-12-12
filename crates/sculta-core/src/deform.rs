@@ -9,19 +9,7 @@ use crate::mesh::{edge_key, PolyMesh};
 use smallvec::{smallvec, SmallVec};
 use std::collections::HashMap;
 
-/// Subdivide edges longer than `max_edge_len` via midpoint triangle splitting (preserving watertightness).
-pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u32) -> PolyMesh {
-    let steps = steps.clamp(1, 24);
-    let bb = mesh.aabb();
-    let sz = bb.size();
-    let axis_len = match axis {
-        'x' | 'X' => sz.x,
-        'y' | 'Y' => sz.y,
-        _ => sz.z,
-    };
-    let target_len = (axis_len / (steps as f64)).max(1e-4);
-
-    // Triangulate first so midpoint splits never create T-junctions across shared edges
+fn triangulate_for_deform(mesh: &PolyMesh, op_id: u32) -> PolyMesh {
     let mut cur = PolyMesh::new();
     cur.verts = mesh.verts.clone();
     cur.materials = mesh.materials.clone();
@@ -35,6 +23,23 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
             cur.faces[nf].tags = f.tags.clone();
         }
     }
+    cur
+}
+
+/// Subdivide edges longer than `max_edge_len` via midpoint triangle splitting (preserving watertightness).
+pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u32) -> PolyMesh {
+    let steps = steps.clamp(1, 24);
+    let bb = mesh.aabb();
+    let sz = bb.size();
+    let axis_len = match axis {
+        'x' | 'X' => sz.x,
+        'y' | 'Y' => sz.y,
+        _ => sz.z,
+    };
+    let target_len = (axis_len / (steps as f64)).max(1e-4);
+
+    // Triangulate first so midpoint splits never create T-junctions across shared edges
+    let mut cur = triangulate_for_deform(mesh, op_id);
 
     // Up to 4 uniform midpoint-refinement passes until longest edge <= target_len (capped at 40k tris)
     for _pass in 0..4 {
@@ -87,7 +92,7 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
 /// convex pieces there, and a shared edge gets the same cut points from both sides, so the mesh
 /// stays watertight. A face inside one slab (a gear's end face) is left as it is. Fewer planes are
 /// used when the cuts would pass 40,000 triangles.
-pub fn subdivide_across_axis(mesh: &PolyMesh, axis: char, steps: usize, op_id: u32) -> PolyMesh {
+fn subdivide_across_axis(mesh: &PolyMesh, axis: char, steps: usize, op_id: u32) -> PolyMesh {
     let ax = match axis {
         'x' | 'X' => 0,
         'y' | 'Y' => 1,
@@ -98,19 +103,7 @@ pub fn subdivide_across_axis(mesh: &PolyMesh, axis: char, steps: usize, op_id: u
     let (lo, len) = (coord(bb.min), coord(bb.size()));
     let eps = 1e-9 * len.abs().max(1e-9);
 
-    let mut cur = PolyMesh::new();
-    cur.verts = mesh.verts.clone();
-    cur.materials = mesh.materials.clone();
-    cur.smooth_angle_deg = mesh.smooth_angle_deg;
-    cur.weighted_normals = mesh.weighted_normals;
-    cur.pivot = mesh.pivot;
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        for tri in mesh.triangulate_face(fi) {
-            let nf = cur.add_face(SmallVec::from_slice(&tri), op_id, None);
-            cur.faces[nf].mat_id = f.mat_id;
-            cur.faces[nf].tags = f.tags.clone();
-        }
-    }
+    let cur = triangulate_for_deform(mesh, op_id);
 
     // The planes strictly between two axis coordinates, as a range of `planes`.
     let between = |planes: &[f64], ta: f64, tb: f64| {
@@ -122,7 +115,7 @@ pub fn subdivide_across_axis(mesh: &PolyMesh, axis: char, steps: usize, op_id: u
         let t = [coord(m.verts[f[0]]), coord(m.verts[f[1]]), coord(m.verts[f[2]])];
         (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]))
     };
-    // A triangle crossing n planes becomes 2n + 1 triangles.
+    // Each crossed plane adds at most two triangles. A cut through an existing vertex adds one.
     let mut planes: Vec<f64> = Vec::new();
     for slabs in (1..=steps.clamp(1, 24)).rev() {
         planes = (1..slabs).map(|k| lo + len * k as f64 / slabs as f64).collect();

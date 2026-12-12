@@ -769,6 +769,44 @@ fn keep_decision(op: BoolOp, is_a: bool, loc: Loc) -> Option<bool> {
     }
 }
 
+/// High bit of a triangle's `tag_idx` (and of the `op_id` stash during cleanup): the low bits then
+/// index a [`ColorSrc`] instead of the tag table. Only faces with a color per corner get one, so
+/// parts without colors intern, split and clean up exactly as before.
+const COLOR_SRC_BIT: u32 = 1 << 31;
+
+/// A source face with a color per corner, in working space. Every output face that comes from it
+/// takes the color at each of its corners from where that corner lies on it, after cleanup, so
+/// welds, T-junction splits and flips need not carry colors.
+struct ColorSrc {
+    /// The face's entry in the tag table.
+    tag_idx: u32,
+    /// The face's triangles and their corner colors.
+    tris: SmallVec<[([Vec3; 3], crate::spatial::CornerColors); 2]>,
+}
+
+impl ColorSrc {
+    /// `tag_idx` for a face without per-corner colors; otherwise a new [`ColorSrc`] for face `fi`
+    /// and its index with [`COLOR_SRC_BIT`] set.
+    fn intern(mesh: &PolyMesh, fi: usize, nf_frame: &NormFrame, tag_idx: u32, srcs: &mut Vec<ColorSrc>) -> u32 {
+        let f = &mesh.faces[fi];
+        if f.colors.is_empty() || f.colors.len() != f.verts.len() || srcs.len() >= COLOR_SRC_BIT as usize {
+            return tag_idx;
+        }
+        let tris = mesh
+            .triangulate_face_corners(fi)
+            .into_iter()
+            .map(|t| (t.map(|ci| nf_frame.to_norm(mesh.verts[f.verts[ci]])), t.map(|ci| f.colors[ci])))
+            .collect();
+        srcs.push(ColorSrc { tag_idx, tris });
+        COLOR_SRC_BIT | (srcs.len() - 1) as u32
+    }
+
+    /// The color at `p`: interpolated at the point of the face nearest to `p`.
+    fn color_at(&self, p: Vec3) -> [f32; 4] {
+        crate::spatial::nearest_corner_color(p, self.tris.iter().map(|(v, c)| (v, c))).unwrap_or([1.0; 4])
+    }
+}
+
 struct OutTri {
     v: [Vec3; 3],
     tag_idx: u32,
@@ -922,6 +960,10 @@ fn intern_tags(
     id
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "triangle extraction threads tags, materials, surfaces and corner colors of each face"
+)]
 fn extract_tris(
     mesh: &PolyMesh,
     nf_frame: &NormFrame,
@@ -930,6 +972,7 @@ fn extract_tris(
     surf_offset: u32,
     override_op_id: Option<u32>,
     tag_table: &mut Vec<(SmallVec<[Tag; 2]>, u32)>,
+    color_srcs: &mut Vec<ColorSrc>,
 ) -> (Vec<Tri>, Vec<TriMeta>) {
     let cap = mesh.faces.len() * 2;
     let mut out = Vec::with_capacity(cap);
@@ -937,6 +980,7 @@ fn extract_tris(
     for (fi, f) in mesh.faces.iter().enumerate() {
         let face_op_id = override_op_id.unwrap_or(f.op_id);
         let tid = intern_tags(&f.tags, extra_tag, face_op_id, tag_table);
+        let tid = ColorSrc::intern(mesh, fi, nf_frame, tid, color_srcs);
         let mid = if mat_remap.is_empty() {
             f.mat_id
         } else {
@@ -1499,6 +1543,8 @@ struct PreparedCsgA<'a> {
     arrangement: bool,
     tag_table: Vec<(SmallVec<[Tag; 2]>, u32)>,
     tag_table_a_len: usize,
+    color_srcs: Vec<ColorSrc>,
+    color_srcs_a_len: usize,
     merged_mats: Vec<crate::mesh::Material>,
     b_mat_remap: Vec<u16>,
 }
@@ -1568,14 +1614,15 @@ impl<'a> PreparedCsgA<'a> {
         }
 
         let mut tag_table: Vec<(SmallVec<[Tag; 2]>, u32)> = Vec::with_capacity(16);
+        let mut color_srcs: Vec<ColorSrc> = Vec::new();
         let (tris_a, meta_a, n_src_a, frozen) = match local {
             None => {
-                let (t, m) = extract_tris(a, nf_frame, None, &[], 0, None, &mut tag_table);
+                let (t, m) = extract_tris(a, nf_frame, None, &[], 0, None, &mut tag_table, &mut color_srcs);
                 let n = t.len();
                 (t, m, n, Frozen { keys: Vec::new(), edges: Vec::new() })
             }
             Some(lp) => {
-                let (mut t, m) = extract_tris_of(a, &lp.patch, nf_frame, &mut tag_table);
+                let (mut t, m) = extract_tris_of(a, &lp.patch, nf_frame, &mut tag_table, &mut color_srcs);
                 let n = t.len();
                 extract_tris_geom_only(a, &lp.classify, nf_frame, &mut t);
                 let keys = lp.seam_keys.iter().map(|&(k, _)| k).collect();
@@ -1583,6 +1630,7 @@ impl<'a> PreparedCsgA<'a> {
             }
         };
         let tag_table_a_len = tag_table.len();
+        let color_srcs_a_len = color_srcs.len();
         let bvh_a = match local {
             None => TriBvh::build(&tris_a),
             Some(lp) => TriBvh::build(&tris_a).into_partial(lp.a_bounds),
@@ -1599,6 +1647,8 @@ impl<'a> PreparedCsgA<'a> {
             arrangement: true,
             tag_table,
             tag_table_a_len,
+            color_srcs,
+            color_srcs_a_len,
             merged_mats,
             b_mat_remap,
         }
@@ -1624,6 +1674,7 @@ impl<'a> PreparedCsgA<'a> {
             return (m, bad);
         }
 
+        self.color_srcs.truncate(self.color_srcs_a_len);
         self.tag_table.truncate(self.tag_table_a_len);
         let b_surf_offset = self.a.surfaces.len() as u32;
         let (tris_b, meta_b) = extract_tris(
@@ -1634,6 +1685,7 @@ impl<'a> PreparedCsgA<'a> {
             b_surf_offset,
             Some(op_id),
             &mut self.tag_table,
+            &mut self.color_srcs,
         );
         if tris_b.is_empty() {
             if self.is_local() {
@@ -1732,7 +1784,7 @@ impl<'a> PreparedCsgA<'a> {
             out_a
         };
 
-        let (mut m, bad) = assemble_clean_mesh(out_tris, &self.tag_table, op_id, &self.frozen);
+        let (mut m, bad) = assemble_clean_mesh(out_tris, &self.tag_table, &self.color_srcs, op_id, &self.frozen);
         m.materials = self.merged_mats.clone();
         m.smooth_angle_deg = self.a.smooth_angle_deg;
         m.weighted_normals = self.a.weighted_normals;
@@ -1837,7 +1889,8 @@ struct PreparedSplice {
     patch_faces: Vec<Face>,
 }
 
-type SavedFaceAttr = (usize, Vec<[f32; 2]>, Vec<[f32; 4]>);
+/// UVs a kept face gives up in the result (its colors stay on it), to restore on undo.
+type SavedFaceAttr = (usize, Vec<[f32; 2]>);
 
 struct SavedSplice {
     orig_nv: usize,
@@ -1874,9 +1927,8 @@ impl SavedSplice {
                     }
                 }
                 f.op_id = self.kept_op_ids[ki];
-                if let Some((_, uvs, cols)) = attr_it.next_if(|(aki, _, _)| *aki == ki) {
+                if let Some((_, uvs)) = attr_it.next_if(|(aki, _)| *aki == ki) {
                     f.uvs = uvs.clone();
-                    f.colors = cols.clone();
                 }
                 out.faces.push(f);
                 ki += 1;
@@ -2283,10 +2335,9 @@ impl LocalPatch {
         out.faces.reserve_exact(self.keep.len() + prep.patch_faces.len());
         for &fi in &self.keep {
             let mut f = a.faces[fi].clone();
-            // Same attributes a global boolean gives every surviving face of A.
+            // Same attributes a global boolean gives every surviving face of A: its colors, and no UVs.
             f.op_id = op_id;
             f.uvs.clear();
-            f.colors.clear();
             out.faces.push(f);
         }
         out.faces.extend(prep.patch_faces);
@@ -2321,8 +2372,8 @@ impl LocalPatch {
         for (fi, mut f) in a.faces.drain(..).enumerate() {
             if ki < kept_len && self.keep[ki] == fi {
                 kept_op_ids.push(f.op_id);
-                if !f.uvs.is_empty() || !f.colors.is_empty() {
-                    saved_attrs.push((ki, std::mem::take(&mut f.uvs), std::mem::take(&mut f.colors)));
+                if !f.uvs.is_empty() {
+                    saved_attrs.push((ki, std::mem::take(&mut f.uvs)));
                 }
                 f.op_id = op_id;
                 kept_faces.push(f);
@@ -2439,6 +2490,7 @@ fn extract_tris_of(
     faces: &[usize],
     nf_frame: &NormFrame,
     tag_table: &mut Vec<(SmallVec<[Tag; 2]>, u32)>,
+    color_srcs: &mut Vec<ColorSrc>,
 ) -> (Vec<Tri>, Vec<TriMeta>) {
     let cap = faces.len() * 2;
     let mut out = Vec::with_capacity(cap);
@@ -2446,6 +2498,7 @@ fn extract_tris_of(
     for &fi in faces {
         let f = &mesh.faces[fi];
         let tid = intern_tags(&f.tags, None, f.op_id, tag_table);
+        let tid = ColorSrc::intern(mesh, fi, nf_frame, tid, color_srcs);
         let tm = TriMeta {
             tag_idx: tid,
             mat_id: f.mat_id,
@@ -2800,6 +2853,7 @@ fn split_touching_solids(mesh: &mut PolyMesh) -> bool {
 fn assemble_clean_mesh(
     out_tris: Vec<OutTri>,
     tag_table: &[(SmallVec<[Tag; 2]>, u32)],
+    color_srcs: &[ColorSrc],
     fallback_op_id: u32,
     fz: &Frozen,
 ) -> (PolyMesh, usize) {
@@ -2901,7 +2955,13 @@ fn assemble_clean_mesh(
         }
     }
     for f in &mut m.faces {
-        let tid = f.op_id as usize;
+        let mut tid = f.op_id as usize;
+        if f.op_id & COLOR_SRC_BIT != 0 {
+            if let Some(src) = color_srcs.get((f.op_id & !COLOR_SRC_BIT) as usize) {
+                f.colors = f.verts.iter().map(|&vi| src.color_at(m.verts[vi])).collect();
+                tid = src.tag_idx as usize;
+            }
+        }
         if let Some((tags, face_op_id)) = tag_table.get(tid) {
             f.op_id = *face_op_id;
             f.tags = tags.clone();
@@ -3611,6 +3671,8 @@ fn simplify_coplanar_mesh(mesh: &mut PolyMesh, fz: &Frozen) -> bool {
             let mut surfs: SmallVec<[Option<SurfaceRef>; 3]> = SmallVec::new();
             let mat0 = mesh.faces[v_faces[u][0] as usize].mat_id;
             let mut skip = false;
+            // The source face of the faces in each plane; see the check below.
+            let mut plane_srcs: SmallVec<[(Vec3, u32); 2]> = SmallVec::new();
             for &fi32 in &v_faces[u] {
                 let fi = fi32 as usize;
                 if mesh.faces[fi].mat_id != mat0 {
@@ -3637,6 +3699,17 @@ fn simplify_coplanar_mesh(mesh: &mut PolyMesh, fz: &Frozen) -> bool {
                         break;
                     }
                     planes.push(n);
+                }
+                // A collapse reshapes the faces of one plane among themselves; between two source
+                // faces, one of them colored, that would stretch one face's colors over the other.
+                let src = mesh.faces[fi].op_id;
+                match plane_srcs.iter().find(|(p, _)| p.dot(n) > 1.0 - 1e-6) {
+                    Some(&(_, s)) if s != src && (s | src) & COLOR_SRC_BIT != 0 => {
+                        skip = true;
+                        break;
+                    }
+                    Some(_) => {}
+                    None => plane_srcs.push((n, src)),
                 }
             }
             if skip || planes.is_empty() || surfs.len() > planes.len() {
@@ -6998,6 +7071,49 @@ mod tests {
         assert!(!point_in_tri_3d(Vec3::new(-1e-3, -0.5e-7, 0.0), &t));
         // Within 1e-7 of an edge: in.
         assert!(point_in_tri_3d(Vec3::new(0.5, -0.5e-7, 0.0), &t) && point_in_tri_3d(Vec3::new(-0.5e-7, 0.0, 0.0), &t));
+    }
+
+    #[test]
+    fn local_and_global_booleans_give_the_same_vertex_colors() {
+        // A painted sphere (512 faces, enough to localize) with a small box added at its top.
+        let sphere = crate::primitives::make_sphere(1.0, 32, 16, 1);
+        let params = crate::ops::VColorParams {
+            low: Some([0.9, 0.2, 0.1, 1.0]),
+            high: Some([0.1, 0.3, 0.9, 1.0]),
+            ..Default::default()
+        };
+        let a = crate::ops::op_vcolor(&sphere, &params).unwrap();
+        let mut b = crate::primitives::make_box(0.3, 0.3, 0.3, 2);
+        b.translate(Vec3::new(0.1, 0.0, 0.95));
+        let (local, prov, _) =
+            boolean_op_unchecked_core(OperandA::Borrowed(&a), &b, BoolOp::Union, Some("box"), 3, true).unwrap();
+        assert!(prov.kept_prefix > 0, "the local splice ran");
+        let mut prep = PreparedCsgA::with_faces(&a, &b, &NormFrame::IDENTITY, None);
+        let (global, bad) = prep.run(&b, BoolOp::Union, Some("bool:box"), 3);
+        assert_eq!(bad, 0);
+        // Every corner of a face from the sphere has a color, and both results give each position
+        // the same one.
+        let corners = |m: &PolyMesh| {
+            let mut out: Vec<([i64; 3], [f32; 4])> = Vec::new();
+            for f in m.faces.iter().filter(|f| !f.tags.iter().any(|t| t.as_str() == "bool:box")) {
+                assert_eq!(f.colors.len(), f.verts.len());
+                for (&vi, &c) in f.verts.iter().zip(&f.colors) {
+                    let p = m.verts[vi];
+                    out.push(([p.x, p.y, p.z].map(|x| (x * 1e6).round() as i64), c));
+                }
+            }
+            out.sort_by_key(|e| e.0);
+            out
+        };
+        let (cl, cg) = (corners(&local), corners(&global));
+        let mut matched = 0;
+        for (k, c) in &cg {
+            if let Ok(i) = cl.binary_search_by_key(k, |e| e.0) {
+                assert!((0..4).all(|j| (cl[i].1[j] - c[j]).abs() < 1e-5), "{:?} vs {c:?}", cl[i].1);
+                matched += 1;
+            }
+        }
+        assert!(matched > cg.len() / 2, "{matched} of {} corners found in both", cg.len());
     }
 
     #[test]

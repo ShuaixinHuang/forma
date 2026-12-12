@@ -13,7 +13,7 @@ const scene = host<ScultaSession, Action, boolean>({
     s.tx("rollback", "clean");
     const tool = `box(1,1,1) | rot(0,0,${angle})`;
     const x = angle ? 1.499999 : 1.5;
-    const obs = s.eval(`p = base | add(${tool}, at=(${x},${y},1.5))`, { strict: true });
+    const obs = s.eval(`p = base | add(${tool}, at=(${x},${y},1.5))`, { strict: false });
     // The rightmost corner is outside the base and must survive an exact union.
     const theta = angle * Math.PI / 180;
     const expected = x + (Math.cos(theta) + Math.sin(theta)) / 2;

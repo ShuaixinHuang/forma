@@ -786,6 +786,18 @@ fn detect_cylinders(
             continue;
         }
 
+        // Verify patch centroids also lie near the fitted cylinder surface so wide planar faces
+        // flanked by 45deg chamfers (whose boundary vertices can sit near a circle while their
+        // interior sagitta sits far inside it) are not misclassified as a cylinder.
+        let centroids_on_cyl = cluster.iter().all(|&pid| {
+            let c = patches[pid].centroid;
+            let r_c = (c.dot(u) - cx).hypot(c.dot(v) - cy);
+            (r_c - radius).abs() <= max_tol
+        });
+        if !centroids_on_cyl {
+            continue;
+        }
+
         // Compute angular sweep around fitted circle center.
         let mut angles: Vec<f64> = cluster
             .iter()

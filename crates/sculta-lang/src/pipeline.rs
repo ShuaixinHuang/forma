@@ -360,15 +360,18 @@ const MAX_TOTAL_COMP_STEPS: usize = 8192;
 const MAX_MACRO_DEPTH: usize = 16;
 const MAX_MACRO_CALLS: usize = 2048;
 
-/// Count-like arguments (segs, levels, n, degree) must be whole non-negative integers.
-fn whole_count(v: f64, ctx: &str) -> Result<usize, String> {
+/// Count-like arguments must be whole non-negative integers.
+fn whole_count_named(v: f64, param: &str, ctx: &str) -> Result<usize, String> {
     if v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v <= 1.0e9 {
         Ok(v as usize)
     } else {
-        Err(format!(
-            "{ctx}: count arguments (segs, levels, n, degree) must be whole numbers >= 0 (got {v})"
-        ))
+        Err(format!("{ctx}: {param} must be whole numbers >= 0 (got {v})"))
     }
+}
+
+/// Count-like arguments (segs, levels, n, degree) must be whole non-negative integers.
+fn whole_count(v: f64, ctx: &str) -> Result<usize, String> {
+    whole_count_named(v, "count arguments (segs, levels, n, degree)", ctx)
 }
 
 /// Whole signed integer helper for `range(start, stop, step)` bounds.
@@ -989,6 +992,7 @@ struct Parser<'a> {
     vars: HashMap<String, Val>,
     macros: HashMap<String, MacroDef>,
     last_stmt_bare_selector: Option<(usize, String, String)>,
+    current_target: Option<String>,
     pending_group: Option<String>,
     bool_read_depth: usize,
     consumed_reads: Vec<String>,
@@ -1121,6 +1125,7 @@ impl<'a> Parser<'a> {
     fn parse_stmt(&mut self) -> Result<(), String> {
         let stmt_line = self.line();
         self.last_stmt_bare_selector = None;
+        self.current_target = None;
         self.pending_group = None;
         self.consumed_reads.clear();
         self.refined_reads.clear();
@@ -1140,6 +1145,7 @@ impl<'a> Parser<'a> {
                 }
                 self.bump(); // ident
                 self.bump(); // '='
+                self.current_target = Some(name.clone());
                 let rhs_start = self.pos;
                 let (val, val_certs) = self.parse_pipe_certified()?;
                 let rhs_end = self.pos;
@@ -1605,8 +1611,10 @@ impl<'a> Parser<'a> {
                                 .map(|k| (edit_distance(&lower, &k.to_lowercase()), k.as_str()))
                                 .min();
                             let hint = match best {
-                                Some((d, k)) if d <= 2.max(id.len() / 3) => {
-                                    format!(" (did you mean '{k}'?)")
+                                Some((d, k)) if d <= 2.max(id.len() / 3) => format!(" (did you mean '{k}'?)"),
+                                _ if id.starts_with('_') => {
+                                    " (`_`-prefixed names are local to a single eval and are not saved to the scene)"
+                                        .into()
                                 }
                                 _ => String::new(),
                             };
@@ -2856,7 +2864,11 @@ impl<'a> Parser<'a> {
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
             "gear" => {
-                let teeth = whole_count(get_num_any(0, &["teeth", "z", "n"], None)?, &ctx)?;
+                let teeth = whole_count_named(
+                    get_num_any(0, &["teeth", "z", "n"], None)?,
+                    "teeth (z)",
+                    &ctx,
+                )?;
                 let module = get_num_any(1, &["module", "m"], Some(1.0))?;
                 let h = get_num_any(2, &["h", "height"], Some(1.0))?;
                 let pa = get_num_any(3, &["pressure_angle", "pa"], Some(20.0))?;
@@ -3224,7 +3236,11 @@ impl<'a> Parser<'a> {
                     sculta_core::ops::bevel_edges_with_warning(&mesh, &sel, w, segs, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?;
                 if let Some(msg) = warn {
-                    self.scene.push_warning(msg);
+                    let loc = match self.current_target.as_deref() {
+                        Some(part) => format!("line {line} ('{part}'): {msg}"),
+                        None => format!("line {line}: {msg}"),
+                    };
+                    self.scene.push_warning(loc);
                 }
                 Ok(out)
             }
@@ -4127,6 +4143,7 @@ pub fn eval_pipe_typed(scene: &mut Scene, src: &str) -> Result<(), crate::LangEr
         vars,
         macros: HashMap::new(),
         last_stmt_bare_selector: None,
+        current_target: None,
         pending_group: None,
         bool_read_depth: 0,
         consumed_reads: Vec::new(),

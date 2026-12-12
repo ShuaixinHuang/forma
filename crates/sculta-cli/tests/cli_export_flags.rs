@@ -64,3 +64,46 @@ fn invalid_export_flag_values_exit_2() {
         assert_eq!(code, 2, "{args:?} should be a usage error: {err}");
     }
 }
+
+#[test]
+fn issue_393_eval_accepts_repeated_and_comma_separated_out_flags() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir();
+    let out_glb = dir.join(format!("sculta_multi_out_{pid}.glb"));
+    let out_stl = dir.join(format!("sculta_multi_out_{pid}.stl"));
+    let out_obj = dir.join(format!("sculta_multi_out_{pid}.obj"));
+    let comma_arg = format!("{},{},{}", out_glb.display(), out_stl.display(), out_obj.display());
+
+    // Repeated --out
+    let (code, err) = run_sculta(
+        &[
+            "eval",
+            "--strict",
+            "--out",
+            out_glb.to_str().unwrap(),
+            "--out",
+            out_stl.to_str().unwrap(),
+            "--out",
+            out_obj.to_str().unwrap(),
+            "-",
+        ],
+        "b = box(1, 1, 1)\n",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out_glb.exists() && out_stl.exists() && out_obj.exists());
+    for p in [&out_glb, &out_stl, &out_obj] {
+        let _ = std::fs::remove_file(p);
+    }
+
+    // Comma-separated --out
+    let (code, err) = run_sculta(&["eval", "--strict", "--out", &comma_arg, "-"], "b = box(1, 1, 1)\n");
+    assert_eq!(code, 0, "{err}");
+    assert!(out_glb.exists() && out_stl.exists() && out_obj.exists());
+    for p in [&out_glb, &out_stl, &out_obj] {
+        let _ = std::fs::remove_file(p);
+    }
+
+    // Empty entry in --out list exits with code 2.
+    let (code, _) = run_sculta(&["eval", "--out", "a.glb,", "-"], "b = box(1, 1, 1)\n");
+    assert_eq!(code, 2);
+}

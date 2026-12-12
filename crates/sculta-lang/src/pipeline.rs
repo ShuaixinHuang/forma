@@ -2714,7 +2714,12 @@ impl<'a> Parser<'a> {
                 let prof = prof_val.as_vec2_list(&ctx)?;
                 let segs = whole_count(get_num_any(1, &["segs", "segments"], Some(32.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "revolve", "segs", segs, 3, 128);
-                sculta_core::primitives::make_revolve(&prof, segs, op_id).map_err(|e| format!("{ctx}: {e}"))?
+                let (mesh, warning) = sculta_core::primitives::make_revolve_with_warning(&prof, segs, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                if let Some(msg) = warning {
+                    self.scene.push_warning(format!("line {line}: {msg}"));
+                }
+                mesh
             }
             "arc_tube" => {
                 let center = if let Some(v) = kw

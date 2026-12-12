@@ -323,9 +323,55 @@ pub fn make_torus(major_r: f64, minor_r: f64, major_segs: usize, minor_segs: usi
     m
 }
 
-/// Revolve a 2D (radius, z) profile around the Z axis to form a watertight solid of revolution.
-/// If the first or last point has radius > 0, it is automatically closed to the Z axis at that Z.
+/// Detect an open outline that could be a ring cross-section (#535). Use the
+/// same validated, deduplicated points as the mesh builder, before adding poles.
+fn revolve_fill_warning(pts: &[(f64, f64)]) -> Option<String> {
+    let (&(r0, z0), middle) = pts.split_first()?;
+    let (&(r1, z1), middle) = middle.split_last()?;
+    if middle.is_empty() || r0 <= 1e-7 || r1 <= 1e-7 || z0 == z1 {
+        return None;
+    }
+
+    // The ends must span the full height (a cup only fills its floor). Within
+    // that span a straight closing edge cuts or touches the profile if its
+    // intermediate vertices change sides or land on the edge. Check just this
+    // new edge in linear time, using local differences for translated profiles.
+    let mut side = None;
+    for &(r, z) in middle {
+        let t = (z - z0) / (z1 - z0);
+        if r <= 1e-7 || !(0.0..=1.0).contains(&t) {
+            return None;
+        }
+        let dr = r - r0;
+        let closing_dr = (r1 - r0) * t;
+        let delta = dr - closing_dr;
+        if delta.abs() <= 1e-12 * dr.abs().max(closing_dr.abs()) {
+            return None;
+        }
+        let positive = delta > 0.0;
+        if side.is_some_and(|prev| prev != positive) {
+            return None;
+        }
+        side = Some(positive);
+    }
+    Some(format!(
+        "The open revolve profile never reaches r=0, so both ends were joined to the axis. \
+         For a hollow ring, end the profile on its first point ({r0}, {z0})."
+    ))
+}
+
+/// Revolve a (radius, z) profile around Z. Open profiles close to the axis.
+/// Repeat the first point to revolve a closed loop with a hollow centre.
 pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<PolyMesh, String> {
+    make_revolve_with_warning(profile, segs, op_id).map(|(mesh, _)| mesh)
+}
+
+/// Like [`make_revolve`], with guidance when an open outline fills the centre.
+pub fn make_revolve_with_warning(
+    profile: &[(f64, f64)],
+    segs: usize,
+    op_id: u32,
+) -> Result<(PolyMesh, Option<String>), String> {
     if profile.len() < 2 {
         return Err("revolve profile requires at least 2 (r, z) points".into());
     }
@@ -354,6 +400,7 @@ pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<P
     }
     let last = *pts.last().expect("revolve profile has at least 2 points");
     let closed_loop = (pts[0].0 - last.0).hypot(pts[0].1 - last.1) < 1e-7;
+    let warning = if closed_loop { None } else { revolve_fill_warning(&pts) };
     if closed_loop {
         pts.pop();
     } else {
@@ -456,7 +503,7 @@ pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<P
             }
         }
     }
-    Ok(m)
+    Ok((m, warning))
 }
 
 /// Sweep a circular tube along a 3D polyline using twist-free parallel transport frames and miter

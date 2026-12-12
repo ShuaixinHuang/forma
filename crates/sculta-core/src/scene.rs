@@ -1768,9 +1768,14 @@ impl Scene {
         at: Vec3,
     ) -> Result<MeshInvariants, SceneError> {
         let op = self.next_op();
-        let mut m = primitives::make_revolve(profile, segs, op).map_err(SceneError::OpFailed)?;
+        let (mut m, warning) = primitives::make_revolve_with_warning(profile, segs, op)
+            .map_err(SceneError::OpFailed)?;
         m.translate(at);
-        self.set_part(name, m)
+        let inv = self.set_part(name, m)?;
+        if let Some(msg) = warning {
+            self.push_warning(msg);
+        }
+        Ok(inv)
     }
 
     #[expect(

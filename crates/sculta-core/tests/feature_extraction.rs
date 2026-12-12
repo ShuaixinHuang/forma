@@ -250,3 +250,16 @@ fn rim_chamfer_bevel_reports_all_planes_and_no_phantom_cylinder() {
         imported_f.planes
     );
 }
+
+#[test]
+fn coarse_stl_cylinders_keep_their_full_ring() {
+    for segs in 8..=12 {
+        let cylinder = make_cylinder(1.0, 2.0, segs, 1);
+        let bytes = export_mesh_bytes_with_unit(&cylinder, "stl", Unit::Millimeter).unwrap();
+        let imported = import_mesh_bytes(&bytes, "stl").unwrap();
+        let f = extract_features(&imported);
+        assert_eq!(f.cylinders.len(), 1, "segs={segs}");
+        assert_eq!(f.cylinders[0].arc_deg, 360.0);
+        assert_eq!(f.planes.len(), 2);
+    }
+}

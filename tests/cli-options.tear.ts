@@ -15,7 +15,7 @@ const command = host<string, Action, boolean>({
     const run = (...args: string[]) => {
       const native = process.env.SCULTA_TEST_CLI;
       const r = spawnSync(native || "node", [...(native ? [] : [cli]), "eval", ...args],
-        { input: script, cwd, encoding: "utf8" });
+        { input: op === "dash" ? "invalid(" : script, cwd, encoding: "utf8" });
       if (r.error) throw r.error;
       return r;
     };

@@ -344,6 +344,8 @@ section(flange, 0.0)
   const missingOutPath = spawnSync(process.execPath, [cli, "eval", "--out", "--json"], boxInput);
   assert.equal(missingOutPath.status, 2, missingOutPath.stderr);
   assert.match(missingOutPath.stderr, /--out requires output path/);
+  const oversized = spawnSync(process.execPath, [cli, "eval", "--size", "4294967296"], boxInput);
+  assert.equal(oversized.status, 2, oversized.stderr);
   const dashScript = join(tmp, "-part.sculta");
   writeFileSync(dashScript, boxInput.input);
   const dashInput = spawnSync(process.execPath, [cli, "eval", "--json", "--", "-part.sculta"], {

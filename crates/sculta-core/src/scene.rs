@@ -1,8 +1,13 @@
 //! Transactional multi-part modeling scene with O(1) copy-on-write snapshots,
 //! automatic topological invariant checks, and a compact (~100-token) LLM observation channel.
 
-use crate::boolean::{boolean_op_certified, BoolOp, OverlapCheck};
-use crate::export_opts::{export_mesh_with_options, export_mesh_with_options_named, write_glb_bytes_opts_named, ExportSettings, GlbOptions};
+use crate::boolean::{
+    boolean_op_certified, tool_nudge_warning, with_tool_nudge_report, BoolOp, OverlapCheck, ToolNudge,
+    BOOLEAN_APPROXIMATE_CODE,
+};
+use crate::export_opts::{
+    export_mesh_with_options, export_mesh_with_options_named, write_glb_bytes_opts_named, ExportSettings, GlbOptions,
+};
 use crate::features::{extract_features, MeshFeatures};
 use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
 use crate::invariants::{DisplayVolume, MeshInvariants};
@@ -133,6 +138,7 @@ impl ContactMesh<'_> {
 
 #[derive(Debug, Clone)]
 struct SceneSnapshot {
+    boolean_approximate: bool,
     parts: BTreeMap<String, Arc<CachedPart>>,
     part_groups: BTreeMap<String, String>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
@@ -158,12 +164,17 @@ struct SceneHistory {
 pub struct SceneTransaction {
     pre_snapshot: SceneSnapshot,
     pre_revision: u64,
+    pre_warnings: Vec<String>,
+    pre_notes: Vec<String>,
     history: Box<SceneHistory>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Observation {
     pub ok: bool,
+    /// True if this session has accepted a known perturbed Boolean. False is not an exactness proof.
+    #[serde(default)]
+    pub boolean_approximate: bool,
     pub elapsed_ms: f64,
     pub parts: BTreeMap<String, MeshInvariants>,
     pub diff: String,
@@ -190,6 +201,8 @@ pub struct Scene {
     /// glTF export defaults (pivot, auto-smooth), set by `pivot(...)` / `smooth(...)` statements or CLI flags.
     pub export_settings: ExportSettings,
     pub strict_manifold: bool,
+    // Conservative scene-wide provenance, restored with undo and checkpoints.
+    boolean_approximate: bool,
     pub allow_fs_import: bool,
     pub fs_import_root: Option<std::path::PathBuf>,
     /// Additional allowed root directories for filesystem imports (e.g. repeatable MCP `--root`).
@@ -235,6 +248,7 @@ impl Scene {
             unit: Unit::default(),
             export_settings: ExportSettings::default(),
             strict_manifold: false,
+            boolean_approximate: false,
             allow_fs_import: true,
             fs_import_root: None,
             fs_import_roots: None,
@@ -487,6 +501,37 @@ impl Scene {
         std::mem::take(&mut self.eval_warnings)
     }
 
+    /// Report only accepted results. A discarded thin sliver leaves no perturbed geometry.
+    #[doc(hidden)]
+    pub fn accept_boolean_nudges(&mut self, context: &str, events: &[ToolNudge]) {
+        if events.is_empty() {
+            return;
+        }
+        if events.iter().any(|e| e.kind.perturbs_result()) {
+            self.boolean_approximate = true;
+            if let Some(message) = tool_nudge_warning(events) {
+                self.push_warning(format!("{context}: {message}"));
+            }
+        } else {
+            self.push_warning(format!(
+                "{context}: Boolean retry discarded a thin sliver and returned an empty result (thin-result suppressions={})",
+                events.len()
+            ));
+        }
+    }
+
+    fn set_reported_part(
+        &mut self,
+        target: &str,
+        mesh: PolyMesh,
+        certs: Option<(bool, bool)>,
+        events: &[ToolNudge],
+    ) -> Result<MeshInvariants, SceneError> {
+        let inv = self.set_part_certified(target, mesh, certs)?;
+        self.accept_boolean_nudges(target, events);
+        Ok(inv)
+    }
+
     pub fn clearance(
         &self,
         a: &str,
@@ -614,7 +659,23 @@ impl Scene {
     /// Export `mesh` (typically from [`Scene::merged_mesh`]) to in-memory bytes by extension,
     /// using this scene's model unit.
     pub fn export_mesh_bytes(&self, mesh: &PolyMesh, ext: &str) -> Result<Vec<u8>, String> {
-        crate::export_opts::export_mesh_bytes_opts(mesh, ext, &self.glb_options(true))
+        let bytes = crate::export_opts::export_mesh_bytes_opts(mesh, ext, &self.glb_options(true))?;
+        if ext.trim_start_matches('.').eq_ignore_ascii_case("glb") {
+            self.mark_approximate_glb(bytes)
+        } else {
+            Ok(bytes)
+        }
+    }
+
+    // The flag belongs to the scene history. Attaching it to a node would
+    // wrongly imply that we know which individual parts were affected.
+    fn mark_approximate_glb(&self, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+        if !self.boolean_approximate {
+            return Ok(bytes);
+        }
+        crate::export_opts::patch_glb_json(&bytes, |root| {
+            root["asset"]["extras"]["boolean_approximate"] = serde_json::Value::Bool(true);
+        })
     }
 
     /// Per-node glTF `extras`: the part's validity and size (in model units), its export pivot, and any
@@ -656,6 +717,7 @@ impl Scene {
         if let Some(name) = part.or_else(|| self.last_part_name()) {
             let mesh = self.get_part(name)?;
             return write_glb_bytes_opts_named(mesh, &self.glb_options(true), name)
+                .and_then(|bytes| self.mark_approximate_glb(bytes))
                 .map_err(SceneError::OpFailed);
         }
         let mesh = self.merged_scene_mesh()?;
@@ -745,6 +807,7 @@ impl Scene {
             })
             .collect();
         crate::export_opts::add_glb_provenance_with_decals(&glb, self.unit, &extras, &asset_decals)
+            .and_then(|bytes| self.mark_approximate_glb(bytes))
             .map_err(SceneError::OpFailed)
     }
 
@@ -783,6 +846,7 @@ impl Scene {
         out.assets = self.assets.clone();
         out.query_notes = self.query_notes.clone();
         out.eval_warnings = self.eval_warnings.clone();
+        out.boolean_approximate = self.boolean_approximate;
         out.unit = self.unit;
 
         for node in self.placed_nodes() {
@@ -934,6 +998,7 @@ impl Scene {
 
     fn capture_snapshot(&self) -> SceneSnapshot {
         SceneSnapshot {
+            boolean_approximate: self.boolean_approximate,
             parts: self.parts.clone(),
             part_groups: self.part_groups.clone(),
             instances: self.instances.clone(),
@@ -948,6 +1013,7 @@ impl Scene {
     }
 
     fn restore_snapshot(&mut self, snap: SceneSnapshot) {
+        self.boolean_approximate = snap.boolean_approximate;
         self.parts = snap.parts;
         self.part_groups = snap.part_groups;
         self.instances = snap.instances;
@@ -981,6 +1047,8 @@ impl Scene {
         SceneTransaction {
             pre_snapshot: self.capture_snapshot(),
             pre_revision: self.revision,
+            pre_warnings: self.eval_warnings.clone(),
+            pre_notes: self.query_notes.clone(),
             history: self.history.clone(),
         }
     }
@@ -1009,8 +1077,8 @@ impl Scene {
         self.restore_snapshot(tx.pre_snapshot);
         self.revision = tx.pre_revision;
         self.history = tx.history;
-        self.query_notes.clear();
-        self.eval_warnings.clear();
+        self.query_notes = tx.pre_notes;
+        self.eval_warnings = tx.pre_warnings;
     }
 
     pub fn push_undo(&mut self) {
@@ -1724,9 +1792,10 @@ impl Scene {
         let a_certs = self.part_certificates_for_arc(target, &a);
         let b = Arc::clone(self.get_part(other)?);
         let op = self.next_op();
-        let (res, certs) = boolean_op_certified(&a, a_certs, &b, op_kind, Some(other), op)
-            .map_err(SceneError::OpFailed)?;
-        let inv = self.set_part_certified(target, res, Some(certs))?;
+        let ((res, certs), events) =
+            with_tool_nudge_report(|| boolean_op_certified(&a, a_certs, &b, op_kind, Some(other), op))
+                .map_err(SceneError::OpFailed)?;
+        let inv = self.set_reported_part(target, res, Some(certs), &events)?;
         if !keep_other && target != other {
             self.parts.remove(other);
             self.part_order.retain(|name| name != other);
@@ -1743,8 +1812,9 @@ impl Scene {
     ) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
-        let res = ops::extrude_faces(&m, sel, dist, dir, op).map_err(SceneError::OpFailed)?;
-        self.set_part(target, res)
+        let (res, events) =
+            with_tool_nudge_report(|| ops::extrude_faces(&m, sel, dist, dir, op)).map_err(SceneError::OpFailed)?;
+        self.set_reported_part(target, res, None, &events)
     }
 
     pub fn inset(
@@ -1769,12 +1839,14 @@ impl Scene {
     ) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
-        let (res, warn) = ops::bevel_edges_with_warning(&m, sel, width, segments, op)
-            .map_err(SceneError::OpFailed)?;
+        let ((res, warn), events) =
+            with_tool_nudge_report(|| ops::bevel_edges_with_warning(&m, sel, width, segments, op))
+                .map_err(SceneError::OpFailed)?;
+        let inv = self.set_reported_part(target, res, None, &events)?;
         if let Some(msg) = warn {
             self.push_warning(msg);
         }
-        self.set_part(target, res)
+        Ok(inv)
     }
 
     pub fn subsurf(&mut self, target: &str, levels: usize) -> Result<MeshInvariants, SceneError> {
@@ -1797,8 +1869,9 @@ impl Scene {
     ) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
-        let res = ops::shell_solid(&m, thickness, open_top, op).map_err(SceneError::OpFailed)?;
-        self.set_part(target, res)
+        let (res, events) =
+            with_tool_nudge_report(|| ops::shell_solid(&m, thickness, open_top, op)).map_err(SceneError::OpFailed)?;
+        self.set_reported_part(target, res, None, &events)
     }
 
     pub fn transform(
@@ -1864,8 +1937,9 @@ impl Scene {
     ) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
-        let res = ops::mirror_mesh(&m, axis, union_with_orig, op).map_err(SceneError::OpFailed)?;
-        self.set_part(target, res)
+        let (res, events) =
+            with_tool_nudge_report(|| ops::mirror_mesh(&m, axis, union_with_orig, op)).map_err(SceneError::OpFailed)?;
+        self.set_reported_part(target, res, None, &events)
     }
 
     pub fn array_linear(
@@ -1877,10 +1951,11 @@ impl Scene {
     ) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
-        let res =
+        let (res, events) = with_tool_nudge_report(|| {
             ops::array_linear_bounded(&m, count, step, union_all, self.max_faces_per_part, op)
-                .map_err(SceneError::OpFailed)?;
-        self.set_part(target, res)
+        })
+        .map_err(SceneError::OpFailed)?;
+        self.set_reported_part(target, res, None, &events)
     }
 
     pub fn array_radial(
@@ -1891,17 +1966,11 @@ impl Scene {
     ) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
-        let res = ops::array_radial_ex_bounded(
-            &m,
-            count,
-            0.0,
-            'z',
-            union_all,
-            self.max_faces_per_part,
-            op,
-        )
+        let (res, events) = with_tool_nudge_report(|| {
+            ops::array_radial_ex_bounded(&m, count, 0.0, 'z', union_all, self.max_faces_per_part, op)
+        })
         .map_err(SceneError::OpFailed)?;
-        self.set_part(target, res)
+        self.set_reported_part(target, res, None, &events)
     }
 
     /// Combine ALL named scene parts into a single `PolyMesh`, preserving every part's materials and colors.
@@ -1949,8 +2018,14 @@ impl Scene {
                 .parts
                 .get(p)
                 .ok_or_else(|| SceneError::UnknownPart(p.to_string(), self.part_list_str()))?;
-            export_mesh_with_options_named(&entry.mesh, path, &self.glb_options(true), p)
-                .map_err(SceneError::OpFailed)?;
+            if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("glb")) {
+                let bytes = self.export_part_glb_bytes(Some(p))?;
+                std::fs::write(path, bytes)
+                    .map_err(|e| SceneError::OpFailed(format!("create {}: {e}", path.display())))?;
+            } else {
+                export_mesh_with_options_named(&entry.mesh, path, &self.glb_options(true), p)
+                    .map_err(SceneError::OpFailed)?;
+            }
             return Ok(entry.inv.clone());
         }
         let mesh = self.merged_scene_mesh()?;
@@ -1967,6 +2042,9 @@ impl Scene {
     ) -> Observation {
         let mut invs = BTreeMap::new();
         let mut warnings = self.eval_warnings.clone();
+        if self.boolean_approximate && !warnings.iter().any(|w| w.contains(BOOLEAN_APPROXIMATE_CODE)) {
+            warnings.push(format!("{BOOLEAN_APPROXIMATE_CODE}: scene history includes a Boolean with a shifted tool. Individual affected parts are unknown."));
+        }
         let mut lines = vec![String::new()];
 
         let mut all_manifold = true;
@@ -2168,6 +2246,7 @@ impl Scene {
 
         Observation {
             ok: all_manifold,
+            boolean_approximate: self.boolean_approximate,
             elapsed_ms,
             parts: invs,
             diff,
@@ -2198,6 +2277,14 @@ impl Scene {
         use crate::spatial::{classify_contact, ContactKind, PartContact};
 
         let mut findings: Vec<LintFinding> = Vec::new();
+        if self.boolean_approximate {
+            findings.push(LintFinding {
+                severity: LintSeverity::Warn,
+                code: BOOLEAN_APPROXIMATE_CODE.into(),
+                part: "scene".into(),
+                message: "A Boolean used a shifted tool. Its displacement does not bound the output error.".into(),
+            });
+        }
         let active_parts: Vec<(&String, &Arc<CachedPart>)> = self
             .parts
             .iter()

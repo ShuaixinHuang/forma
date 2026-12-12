@@ -4959,6 +4959,8 @@ impl OperandA<'_> {
     }
 }
 
+/// Geometry-only Boolean. Wrap it in [`with_tool_nudge_report`] to learn whether the result was
+/// computed on a perturbed tool (see [`ToolNudge`]); unwrapped, it behaves as before.
 pub fn boolean_op(
     a: &PolyMesh,
     b: &PolyMesh,
@@ -5090,6 +5092,10 @@ fn boolean_op_owned_step(
         let ret_a = restored_a.take().unwrap_or(a);
         return Err(Box::new((ret_a, String::new())));
     }
+    // Publish only the selected result, after validation and any alternative pass.
+    if let Some(event) = prov.nudge {
+        record_tool_nudge(event);
+    }
     Ok((res, (si_ok, manifold_ok)))
 }
 
@@ -5130,6 +5136,10 @@ fn boolean_op_with_certs(
         && res.faces_have_distinct_verts(prov.kept_prefix);
     if write_certs {
         res.add_certificates(si, manifold);
+    }
+    // Publish only the selected result, after validation and any alternative pass.
+    if let Some(event) = prov.nudge {
+        record_tool_nudge(event);
     }
     Ok((res, (si, manifold)))
 }
@@ -5631,6 +5641,7 @@ fn boolean_op_unchecked_core(
                                 rebuilt_from: lp.patch,
                                 old_sigs: Some(old_sigs),
                                 proof: Proof::GivenA,
+                                nudge: None,
                             },
                             Some(saved),
                         )
@@ -5644,6 +5655,7 @@ fn boolean_op_unchecked_core(
                                 rebuilt_from: lp.patch,
                                 old_sigs: None,
                                 proof: Proof::GivenA,
+                                nudge: None,
                             },
                             None,
                         )
@@ -5732,6 +5744,8 @@ fn boolean_op_unchecked_core(
         union_detached_limit.is_some_and(|lim| connected_face_groups(m).len() >= lim)
     };
     let mut detached_fallback: Option<(PolyMesh, Provenance)> = None;
+    let reporting = TOOL_NUDGES.with(|n| n.borrow().is_some());
+    let nudge = |bp: &PolyMesh, k, kind| reporting.then(|| ToolNudge::new(b_ref, bp, norm, op_id, k, kind));
     let mut bp = b_ref.clone();
     if try_local {
         for k in 0..TOOL_PERTURBATIONS.len() {
@@ -5739,20 +5753,20 @@ fn boolean_op_unchecked_core(
             if let Ok((lp, ps)) = local_attempt(a, &bp) {
                 let kept = lp.keep.len();
                 let r = lp.finish_splice_borrowed(a, ps, op_id);
-                let sol = (
-                    r,
-                    Provenance {
-                        kept_prefix: kept,
-                        rebuilt_from: lp.patch,
-                        old_sigs: None,
-                        proof: Proof::GivenA,
-                    },
-                );
-                if is_detached_union(&sol.0) {
-                    detached_fallback.get_or_insert(sol);
+                let mut prov = Provenance {
+                    kept_prefix: kept,
+                    rebuilt_from: lp.patch,
+                    old_sigs: None,
+                    proof: Proof::GivenA,
+                    nudge: None,
+                };
+                if is_detached_union(&r) {
+                    prov.nudge = nudge(&bp, k, ToolNudgeKind::Detached);
+                    detached_fallback.get_or_insert((r, prov));
                     continue;
                 }
-                return Ok((sol.0, sol.1, None));
+                prov.nudge = nudge(&bp, k, ToolNudgeKind::Localized);
+                return Ok((r, prov, None));
             }
         }
     }
@@ -5762,6 +5776,7 @@ fn boolean_op_unchecked_core(
     };
     let mut best = res;
     let mut best_bad = bad0;
+    let mut best_moved: Option<ToolNudge> = None;
     for k in 0..TOOL_PERTURBATIONS.len() {
         perturb_tool(b_ref, k, &mut bp, norm);
         let (cand, mut bad) = prep_a.run(&bp, op, tag_str.as_deref(), op_id);
@@ -5778,26 +5793,40 @@ fn boolean_op_unchecked_core(
                 let b_ext = bs.x.max(bs.y).max(bs.z);
                 let thickness = 2.0 * cand.signed_volume().abs() / area.max(1e-300);
                 if thickness < 5e-4 * b_ext + 1e-4 {
-                    return Ok((PolyMesh::new(), Provenance::default(), None));
+                    let prov = Provenance {
+                        nudge: nudge(&bp, k, ToolNudgeKind::ThinResultSuppressed),
+                        ..Default::default()
+                    };
+                    return Ok((PolyMesh::new(), prov, None));
                 }
             }
-            let out = (unnormalize(cand), Provenance { proof: Proof::Whole, ..Default::default() });
-            if is_detached_union(&out.0) {
-                detached_fallback.get_or_insert(out);
+            let out = unnormalize(cand);
+            let mut prov = Provenance {
+                proof: Proof::Whole,
+                ..Default::default()
+            };
+            if is_detached_union(&out) {
+                prov.nudge = nudge(&bp, k, ToolNudgeKind::Detached);
+                detached_fallback.get_or_insert((out, prov));
                 continue;
             }
-            return Ok((out.0, out.1, None));
+            prov.nudge = nudge(&bp, k, ToolNudgeKind::Global);
+            return Ok((out, prov, None));
         }
         if bad < best_bad {
             best_bad = bad;
             best = cand;
+            best_moved = nudge(&bp, k, ToolNudgeKind::BestEffort);
         }
     }
-    if let Some(res) = detached_fallback {
-        return Ok((res.0, res.1, None));
+    if let Some((out, prov)) = detached_fallback {
+        return Ok((out, prov, None));
     }
-
-    Ok((unnormalize(best), Provenance::default(), None))
+    let prov = Provenance {
+        nudge: best_moved,
+        ..Default::default()
+    };
+    Ok((unnormalize(best), prov, None))
 }
 
 /// True when any bad or unoriented non-seam edge of `mesh` lies near a frozen seam vertex (`<= 5e-4`),
@@ -5865,6 +5894,144 @@ fn bad_edges_near_frozen(mesh: &PolyMesh, fz: &Frozen) -> bool {
         i = j;
     }
     false
+}
+
+/// Stable machine-readable warning/error marker. This describes operand perturbation, not a
+/// certificate or bound on the Boolean output's geometric error.
+pub const BOOLEAN_APPROXIMATE_CODE: &str = "SCULTA_BOOLEAN_APPROXIMATE";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolNudgeKind {
+    Localized,
+    Global,
+    Detached,
+    BestEffort,
+    ThinResultSuppressed,
+}
+
+impl ToolNudgeKind {
+    /// Whether the returned geometry came from a perturbed tool. `ThinResultSuppressed` returns
+    /// no geometry at all (the sliver the nudge produced is discarded and the true result is
+    /// taken to be empty), so it is reported but does not make a result approximate.
+    pub fn perturbs_result(self) -> bool {
+        !matches!(self, Self::ThinResultSuppressed)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToolNudge {
+    pub op_id: u32,
+    pub attempt: usize,
+    pub kind: ToolNudgeKind,
+    /// Largest measured working-space tool vertex displacement converted to model units.
+    /// None means the measurement was nonfinite or otherwise unavailable.
+    pub displacement: Option<f64>,
+}
+
+impl ToolNudge {
+    fn new(
+        b: &PolyMesh,
+        bp: &PolyMesh,
+        norm: Option<(f64, Vec3)>,
+        op_id: u32,
+        attempt: usize,
+        kind: ToolNudgeKind,
+    ) -> Self {
+        let displacement = nudge_distance(b, bp, norm);
+        Self {
+            op_id,
+            attempt,
+            kind,
+            displacement,
+        }
+    }
+}
+
+thread_local! {
+    static TOOL_NUDGES: std::cell::RefCell<Option<Vec<ToolNudge>>> = const { std::cell::RefCell::new(None) };
+}
+
+// Restore the parent capture even during unwinding. Do not leave process-lifetime ambient events.
+struct NudgeScope(Option<Vec<ToolNudge>>);
+impl Drop for NudgeScope {
+    fn drop(&mut self) {
+        TOOL_NUDGES.with(|n| *n.borrow_mut() = self.0.take());
+    }
+}
+
+/// Capture accepted Boolean tool perturbations for this call, isolated from the next
+/// unrelated caller. Nested calls are isolated: their owner must handle their returned report.
+/// A failed operation never publishes a partial report. Do not ignore the returned report.
+pub fn with_tool_nudge_report<T, E>(f: impl FnOnce() -> Result<T, E>) -> Result<(T, Vec<ToolNudge>), E> {
+    let parent = TOOL_NUDGES.with(|n| n.replace(Some(Vec::new())));
+    let scope = NudgeScope(parent);
+    let result = f();
+    let events = TOOL_NUDGES.with(|n| n.borrow_mut().take().unwrap_or_default());
+    drop(scope);
+    result.map(|value| (value, events))
+}
+
+// A failed batch must discard the events from earlier successful subgroups.
+fn report_nudges_in_scope<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let mark = TOOL_NUDGES.with(|n| n.borrow().as_ref().map(Vec::len));
+    let result = f();
+    if let (Err(_), Some(mark)) = (&result, mark) {
+        TOOL_NUDGES.with(|n| {
+            if let Some(events) = n.borrow_mut().as_mut() {
+                events.truncate(mark);
+            }
+        });
+    }
+    result
+}
+
+/// Aggregate operand displacement only. Topology/volume/output Hausdorff error are not bounded
+/// by this value; multiple operations can compound error. No nearest rounding presented as a bound.
+pub fn tool_nudge_warning(events: &[ToolNudge]) -> Option<String> {
+    if events.is_empty() {
+        return None;
+    }
+    let d = events.iter().try_fold(0.0_f64, |m, event| {
+        event
+            .displacement
+            .filter(|d| d.is_finite() && *d >= 0.0)
+            .map(|d| m.max(d))
+    });
+    let distance = d.map_or_else(|| "unknown".to_string(), |d| format!("{d:.9e}"));
+    let suppressed = events
+        .iter()
+        .filter(|e| e.kind == ToolNudgeKind::ThinResultSuppressed)
+        .count();
+    let mut message = format!(
+        "{BOOLEAN_APPROXIMATE_CODE}: Boolean used a shifted tool. Maximum measured vertex displacement={distance} model units. Output error can be larger, and contact or topology may change."
+    );
+    if suppressed > 0 {
+        message.push_str(&format!(" (thin-result suppressions={suppressed})"));
+    }
+    Some(message)
+}
+
+fn nudge_distance(b: &PolyMesh, bp: &PolyMesh, norm: Option<(f64, Vec3)>) -> Option<f64> {
+    if b.verts.len() != bp.verts.len() || b.verts.is_empty() {
+        return None;
+    }
+    let scale = norm.map_or(1.0, |(scale, _)| scale);
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    b.verts.iter().zip(&bp.verts).try_fold(0.0_f64, |max, (&u, &v)| {
+        let d = v - u;
+        let moved = d.x.hypot(d.y).hypot(d.z) * scale;
+        moved.is_finite().then_some(max.max(moved))
+    })
+}
+
+fn record_tool_nudge(event: ToolNudge) {
+    TOOL_NUDGES.with(|n| {
+        if let Some(events) = n.borrow_mut().as_mut() {
+            events.push(event);
+        }
+    });
 }
 
 /// Deterministic `(shift, scale, euler degrees)` nudges of the tool for retrying grazing seams.
@@ -5980,6 +6147,17 @@ pub fn boolean_batch_certified(
 /// moves kept faces in place without cloning `a`.
 #[doc(hidden)]
 pub fn boolean_batch_owned_certified(
+    acc: PolyMesh,
+    known_a_certs: Option<(bool, bool)>,
+    tools: &[PolyMesh],
+    op: BoolOp,
+    b_name: Option<&str>,
+    op_id: u32,
+) -> Result<(PolyMesh, (bool, bool)), String> {
+    report_nudges_in_scope(|| boolean_batch_owned_certified_inner(acc, known_a_certs, tools, op, b_name, op_id))
+}
+
+fn boolean_batch_owned_certified_inner(
     mut acc: PolyMesh,
     known_a_certs: Option<(bool, bool)>,
     tools: &[PolyMesh],
@@ -7096,6 +7274,8 @@ fn face_geom_signature(mesh: &PolyMesh, fi: usize) -> u128 {
 /// same vertex order), for [`certify_from_operand`].
 #[derive(Default)]
 pub(crate) struct Provenance {
+    /// Travels with the candidate until certification selects the final result.
+    nudge: Option<ToolNudge>,
     /// The leading `kept_prefix` faces are copies of faces of A (0 = unknown).
     kept_prefix: usize,
     /// With a known prefix: the faces of A the remaining faces were rebuilt from.
@@ -7414,6 +7594,62 @@ fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nudge_scope_isolation_failure_and_nonfinite_measurement() {
+        let event = ToolNudge {
+            op_id: 1,
+            attempt: 0,
+            kind: ToolNudgeKind::ThinResultSuppressed,
+            displacement: Some(0.25),
+        };
+        let (_, outer) = with_tool_nudge_report(|| {
+            record_tool_nudge(event);
+            let (_, inner) = with_tool_nudge_report(|| {
+                record_tool_nudge(event);
+                Ok::<(), String>(())
+            })
+            .expect("inner");
+            assert_eq!(inner, vec![event]);
+            let failed = with_tool_nudge_report(|| {
+                record_tool_nudge(event);
+                Err::<(), _>("discard")
+            });
+            assert!(failed.is_err());
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let unwind = std::panic::catch_unwind(|| {
+                    let _ = with_tool_nudge_report::<(), String>(|| {
+                        record_tool_nudge(event);
+                        panic!("scope unwind")
+                    });
+                });
+                assert!(unwind.is_err());
+            }
+            Ok::<(), String>(())
+        })
+        .expect("outer");
+        assert_eq!(outer, vec![event]);
+        let (_, next) = with_tool_nudge_report(|| Ok::<(), String>(())).expect("next");
+        assert!(next.is_empty());
+        assert!(tool_nudge_warning(&outer)
+            .expect("warning")
+            .contains("thin-result suppressions=1"));
+        let unknown = ToolNudge {
+            displacement: None,
+            ..event
+        };
+        assert!(tool_nudge_warning(&[event, unknown])
+            .expect("warning")
+            .contains("displacement=unknown"));
+        let mut a = PolyMesh::new();
+        a.add_vert(Vec3::ZERO);
+        let mut b = PolyMesh::new();
+        b.add_vert(Vec3::new(3.0, 4.0, 0.0));
+        assert_eq!(nudge_distance(&a, &b, Some((10.0, Vec3::ZERO))), Some(50.0));
+        b.verts[0].x = f64::NAN;
+        assert_eq!(nudge_distance(&a, &b, None), None);
+    }
 
     #[test]
     fn point_in_tri_tolerance_is_a_distance_even_past_a_short_edge() {

@@ -107,3 +107,39 @@ fn issue_393_eval_accepts_repeated_and_comma_separated_out_flags() {
     let (code, _) = run_sculta(&["eval", "--out", "a.glb,", "-"], "b = box(1, 1, 1)\n");
     assert_eq!(code, 2);
 }
+
+#[test]
+fn json_output_says_when_only_the_last_part_was_written() {
+    let export_json = |cmd: &str, extra: &[&str], tag: &str| {
+        let out = tmp_glb(tag);
+        let mut args = vec![cmd, "--json", "--out", out.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        args.push("-");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sculta"))
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sculta binary");
+        child
+            .stdin
+            .as_mut()
+            .expect("test setup")
+            .write_all(b"a = box(1,1,1)\nb = box(1,1,1, at=(3,0,0))\n")
+            .expect("test setup");
+        let res = child.wait_with_output().expect("test setup");
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(res.status.code(), Some(0));
+        let json: serde_json::Value = serde_json::from_slice(&res.stdout).expect("one JSON object");
+        json
+    };
+    for cmd in ["eval", "lint"] {
+        let json = export_json(cmd, &[], "last_part");
+        let warnings = json["warnings"].as_array().expect("warnings array");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].as_str().unwrap().contains("only the last part ('b')"));
+        let scene = export_json(cmd, &["--scene"], "whole_scene");
+        assert!(scene["warnings"].is_null() || scene["warnings"] == serde_json::json!([]));
+    }
+}

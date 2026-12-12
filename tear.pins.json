@@ -80,6 +80,18 @@
       "kind": "bug",
       "file": "tests/cavity-lint.tear.ts",
       "token": "tpbt1_VFBCVAEBsxiADk5zZUMBAAADAAAAABeM6Pg"
+    },
+    {
+      "id": "subdivisions",
+      "kind": "bug",
+      "file": "tests/subdivisions.tear.ts",
+      "token": "tpbt1_VFBCVAEBsxiADk5zZUMBAAEDAAAAAPi8g-E"
+    },
+    {
+      "id": "half-bevel",
+      "kind": "bug",
+      "file": "tests/half-bevel.tear.ts",
+      "token": "tpbt1_VFBCVAEB1vbgYTnIFL8BAAIDAAAAAE_GPwY"
     }
   ]
 }

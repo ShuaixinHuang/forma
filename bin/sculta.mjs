@@ -70,6 +70,9 @@ async function readStdin() {
   return Buffer.concat(chunks).toString("utf-8");
 }
 
+const outputFormats = new Set(["glb", "blend", "obj", "stl", "3mf", "step", "stp", "svg", "png"]);
+const outputFormat = (path) => extname(path).slice(1).toLowerCase();
+
 async function main() {
   const args = process.argv.slice(2);
   if (args.length === 0 || args[0] === "-h" || args[0] === "--help" || args[0] === "help") {
@@ -225,6 +228,12 @@ async function main() {
   if (renderPath) requireExt(cmd === "render" ? "--out" : "--render", renderPath, "png");
   if (drawPath) requireExt(cmd === "draw" ? "--out" : "--draw", drawPath, "svg");
 
+  for (const path of outPaths) {
+    if (!outputFormats.has(outputFormat(path))) {
+      usageErr(`unsupported output extension for '${path}' (expected ${[...outputFormats].map((format) => "." + format).join(", ")})`);
+    }
+  }
+
   let session;
   try {
     const src = !inFile || inFile === "-" ? await readStdin() : await readFile(inFile, "utf-8");
@@ -265,7 +274,7 @@ async function main() {
     if (renderPath) outPaths.push(renderPath);
     let pngBytes;
     for (const outPath of outPaths) {
-      const ext = extname(outPath).replace(/^\./, "").toLowerCase();
+      const ext = outputFormat(outPath);
       if (ext === "png") {
         pngBytes ??= exportScene
           ? session.exportScenePngBytes(renderSize, renderView)

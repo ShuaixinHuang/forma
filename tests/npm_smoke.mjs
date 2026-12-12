@@ -402,6 +402,14 @@ section(flange, 0.0)
   const missingOutPath = spawnSync(process.execPath, [cli, "eval", "--out", "--json"], boxInput);
   assert.equal(missingOutPath.status, 2, missingOutPath.stderr);
   assert.match(missingOutPath.stderr, /--out requires output path/);
+  // Reject an unsupported output before writing any earlier destination.
+  const preservedOutput = join(tmp, "preserved.OBJ");
+  writeFileSync(preservedOutput, "original");
+  const invalidOutput = spawnSync(process.execPath, [cli, "eval", "--out", `${preservedOutput},${join(tmp, "part.typo")}`], boxInput);
+  assert.equal(invalidOutput.status, 2, invalidOutput.stderr);
+  assert.match(invalidOutput.stderr, /unsupported output extension.*part\.typo/);
+  assert.equal(readFileSync(preservedOutput, "utf-8"), "original");
+
   const oversized = spawnSync(process.execPath, [cli, "eval", "--size", "4294967296"], boxInput);
   assert.equal(oversized.status, 2, oversized.stderr);
   const dashScript = join(tmp, "-part.sculta");

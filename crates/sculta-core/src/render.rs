@@ -35,6 +35,74 @@ struct Framebuffer {
     zbuf: Vec<f32>,
 }
 
+/// Which pixel centres a screen triangle covers, decided exactly.
+///
+/// Vertices snap to 1/16 pixel and the edge functions are evaluated in integers, so a pixel
+/// centre on an edge two triangles share is drawn by exactly one of them (a top-left rule).
+/// Testing it in `f32` with a small tolerance let rounding leave such a pixel to neither.
+struct TriCoverage {
+    /// Per edge, for the pixel centres of the current row: a centre x is covered when
+    /// `slope * x >= need`. `step` moves `need` down one row.
+    edges: [(i128, i128, i128); 3],
+}
+
+impl TriCoverage {
+    /// Coverage of the triangle, starting at pixel row `y`.
+    fn new(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], y: i32) -> Option<Self> {
+        let snap = |p: [f32; 3]| {
+            let fixed = |v: f32| {
+                let v = (f64::from(v) * 16.0).round();
+                (v.abs() < 2f64.powi(50)).then_some(v as i128)
+            };
+            Some([fixed(p[0])?, fixed(p[1])?])
+        };
+        let (a, mut b, mut c) = (snap(p0)?, snap(p1)?, snap(p2)?);
+        let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        if area == 0 {
+            return None;
+        }
+        if area < 0 {
+            std::mem::swap(&mut b, &mut c);
+        }
+        let py = i128::from(y) * 16 + 8;
+        let edge = |from: [i128; 2], to: [i128; 2]| {
+            let d = [to[0] - from[0], to[1] - from[1]];
+            // Of two triangles sharing an edge, each sees it in the opposite direction:
+            // exactly one of them owns the pixel centres lying on it.
+            let owns = d[1] > 0 || (d[1] == 0 && d[0] < 0);
+            // Edge function at the centre of pixel x in row y: k + slope * x.
+            let k = d[0] * (py - from[1]) - d[1] * (8 - from[0]);
+            (-16 * d[1], i128::from(!owns) - k, 16 * d[0])
+        };
+        Some(Self { edges: [edge(b, c), edge(c, a), edge(a, b)] })
+    }
+
+    /// First and last covered pixel column of the current row within `x0..=x1`, then
+    /// moves to the next row.
+    fn next_span(&mut self, x0: i32, x1: i32) -> Option<(usize, usize)> {
+        let (mut lo, mut hi) = (i128::from(x0), i128::from(x1));
+        for (slope, need, step) in &mut self.edges {
+            let (slope, need) = (*slope, std::mem::replace(need, *need - *step));
+            if slope > 0 {
+                lo = lo.max(-Self::floor_div(-need, slope));
+            } else if slope < 0 {
+                hi = hi.min(Self::floor_div(-need, -slope));
+            } else if need > 0 {
+                lo = hi + 1;
+            }
+        }
+        (lo <= hi).then_some((lo as usize, hi as usize))
+    }
+
+    /// `floor(n / d)` for `d > 0`, in 64-bit arithmetic whenever both fit, as on screen.
+    fn floor_div(n: i128, d: i128) -> i128 {
+        match (i64::try_from(n), i64::try_from(d)) {
+            (Ok(n), Ok(d)) => i128::from(n.div_euclid(d)),
+            _ => n.div_euclid(d),
+        }
+    }
+}
+
 impl Framebuffer {
     fn reset(&mut self, w: usize, h: usize) {
         self.w = w;
@@ -83,47 +151,6 @@ impl Framebuffer {
         self.rgb[idx + 2] = b;
     }
 
-    #[inline]
-    fn prep_inv_edx(edx: f32) -> (f32, i8) {
-        if edx > 1e-12 {
-            (1.0 / edx, 1)
-        } else if edx < -1e-12 {
-            (1.0 / edx, -1)
-        } else {
-            (0.0, 0)
-        }
-    }
-
-    #[inline]
-    fn scanline_dx_span(
-        w0_row: f32,
-        w1_row: f32,
-        w2_row: f32,
-        inv_e: [(f32, i8); 3],
-        max_dx: usize,
-    ) -> Option<(usize, usize)> {
-        if max_dx < 8 {
-            return Some((0, max_dx));
-        }
-        let mut lo = 0.0f32;
-        let mut hi = max_dx as f32;
-        for (w, (inv_edx, dir)) in [(w0_row, inv_e[0]), (w1_row, inv_e[1]), (w2_row, inv_e[2])] {
-            if dir > 0 {
-                lo = lo.max((-1e-4 - w) * inv_edx);
-            } else if dir < 0 {
-                hi = hi.min((-1e-4 - w) * inv_edx);
-            } else if w < -1e-4 {
-                return None;
-            }
-        }
-        if lo > hi + 1.0 || hi < -1.0 || lo > max_dx as f32 + 1.0 {
-            return None;
-        }
-        let s0 = (lo.floor() as i32 - 1).max(0) as usize;
-        let s1 = (hi.ceil() as i32 + 1).min(max_dx as i32) as usize;
-        (s0 <= s1).then_some((s0, s1))
-    }
-
     fn raster_tri(
         &mut self,
         p0: [f32; 3],
@@ -155,8 +182,6 @@ impl Framebuffer {
         let inv_area_s = 1.0 / abs_area;
 
         // Precompute exact partial derivatives of w0, w1, w2 wrt px and py (Pineda half-space rasterizer)
-        let e0_dx = (p1[1] - p2[1]) * sign;
-        let e0_dy = (p2[0] - p1[0]) * sign;
         let e1_dx = (p2[1] - p0[1]) * sign;
         let e1_dy = (p0[0] - p2[0]) * sign;
         let e2_dx = (p0[1] - p1[1]) * sign;
@@ -170,31 +195,24 @@ impl Framebuffer {
 
         let px0 = x0 as f32 + 0.5;
         let py0 = y0 as f32 + 0.5;
-        let mut w0_row = ((p1[0] - px0) * (p2[1] - py0) - (p2[0] - px0) * (p1[1] - py0)) * sign;
-        let mut w1_row = ((p2[0] - px0) * (p0[1] - py0) - (p0[0] - px0) * (p2[1] - py0)) * sign;
-        let mut w2_row = ((p0[0] - px0) * (p1[1] - py0) - (p1[0] - px0) * (p0[1] - py0)) * sign;
+        let w1_row = ((p2[0] - px0) * (p0[1] - py0) - (p0[0] - px0) * (p2[1] - py0)) * sign;
+        let w2_row = ((p0[0] - px0) * (p1[1] - py0) - (p1[0] - px0) * (p0[1] - py0)) * sign;
         let mut z_row = z0_s + w1_row * dz_dw1 + w2_row * dz_dw2;
 
         let c0 = color[0];
         let c1 = color[1];
         let c2 = color[2];
         let color4 = [c0, c1, c2, c0, c1, c2, c0, c1, c2, c0, c1, c2];
-        let neg_eps = F32x4::splat(-1e-4);
-        let e0_dx4 = F32x4::splat(e0_dx * 4.0);
-        let e1_dx4 = F32x4::splat(e1_dx * 4.0);
-        let e2_dx4 = F32x4::splat(e2_dx * 4.0);
         let dz_dx4 = F32x4::splat(dz_dx * 4.0);
 
         let x0u = x0 as usize;
         let x1u = x1 as usize;
-        let max_dx = x1u - x0u;
-        let inv_e = [
-            Self::prep_inv_edx(e0_dx),
-            Self::prep_inv_edx(e1_dx),
-            Self::prep_inv_edx(e2_dx),
-        ];
+        let Some(mut coverage) = TriCoverage::new(p0, p1, p2, y0) else {
+            return;
+        };
         for y in y0..=y1 {
-            if let Some((s0, s1)) = Self::scanline_dx_span(w0_row, w1_row, w2_row, inv_e, max_dx) {
+            if let Some((sx0, sx1)) = coverage.next_span(x0, x1) {
+                let (s0, s1) = (sx0 - x0u, sx1 - x0u);
                 let row = y as usize * self.w;
                 let z_slice = &mut self.zbuf[row + x0u..=row + x1u];
                 let rgb_slice = &mut self.rgb[(row + x0u) * 3..(row + x1u + 1) * 3];
@@ -202,14 +220,10 @@ impl Framebuffer {
                 let mut dx = s0;
                 let end = s1 + 1;
                 if dx + 4 <= end {
-                    let mut w0_v = F32x4::step_from(w0_row + dxf * e0_dx, e0_dx);
-                    let mut w1_v = F32x4::step_from(w1_row + dxf * e1_dx, e1_dx);
-                    let mut w2_v = F32x4::step_from(w2_row + dxf * e2_dx, e2_dx);
                     let mut z_v = F32x4::step_from(z_row + dxf * dz_dx, dz_dx);
                     while dx + 4 <= end {
-                        let inside = w0_v.ge(neg_eps).and(w1_v.ge(neg_eps)).and(w2_v.ge(neg_eps));
                         let zcur = F32x4::load_slice(&z_slice[dx..dx + 4]);
-                        let pass = inside.and(z_v.lt(zcur));
+                        let pass = z_v.lt(zcur);
                         let mask = pass.bitmask();
                         if mask == 0xF {
                             z_v.store_slice(&mut z_slice[dx..dx + 4]);
@@ -226,38 +240,26 @@ impl Framebuffer {
                                 }
                             }
                         }
-                        w0_v = w0_v + e0_dx4;
-                        w1_v = w1_v + e1_dx4;
-                        w2_v = w2_v + e2_dx4;
                         z_v = z_v + dz_dx4;
                         dx += 4;
                     }
                 }
                 if dx < end {
                     let tf = dx as f32;
-                    let mut w0 = w0_row + tf * e0_dx;
-                    let mut w1 = w1_row + tf * e1_dx;
-                    let mut w2 = w2_row + tf * e2_dx;
                     let mut z = z_row + tf * dz_dx;
                     while dx < end {
-                        if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 && z < z_slice[dx] {
+                        if z < z_slice[dx] {
                             z_slice[dx] = z;
                             let ci = dx * 3;
                             rgb_slice[ci] = c0;
                             rgb_slice[ci + 1] = c1;
                             rgb_slice[ci + 2] = c2;
                         }
-                        w0 += e0_dx;
-                        w1 += e1_dx;
-                        w2 += e2_dx;
                         z += dz_dx;
                         dx += 1;
                     }
                 }
             }
-            w0_row += e0_dy;
-            w1_row += e1_dy;
-            w2_row += e2_dy;
             z_row += dz_dy;
         }
     }
@@ -298,8 +300,6 @@ impl Framebuffer {
         let sign = area.signum();
         let inv_area_s = 1.0 / abs_area;
 
-        let e0_dx = (p1[1] - p2[1]) * sign;
-        let e0_dy = (p2[0] - p1[0]) * sign;
         let e1_dx = (p2[1] - p0[1]) * sign;
         let e1_dy = (p0[0] - p2[0]) * sign;
         let e2_dx = (p0[1] - p1[1]) * sign;
@@ -327,20 +327,15 @@ impl Framebuffer {
 
         let px0 = x0 as f32 + 0.5;
         let py0 = y0 as f32 + 0.5;
-        let mut w0_row = ((p1[0] - px0) * (p2[1] - py0) - (p2[0] - px0) * (p1[1] - py0)) * sign;
-        let mut w1_row = ((p2[0] - px0) * (p0[1] - py0) - (p0[0] - px0) * (p2[1] - py0)) * sign;
-        let mut w2_row = ((p0[0] - px0) * (p1[1] - py0) - (p1[0] - px0) * (p0[1] - py0)) * sign;
+        let w1_row = ((p2[0] - px0) * (p0[1] - py0) - (p0[0] - px0) * (p2[1] - py0)) * sign;
+        let w2_row = ((p0[0] - px0) * (p1[1] - py0) - (p1[0] - px0) * (p0[1] - py0)) * sign;
         let mut z_row = p0[2] + w1_row * dz_dw1 + w2_row * dz_dw2;
         let mut r_row = c0[0] + w1_row * dr_dw1 + w2_row * dr_dw2;
         let mut g_row = c0[1] + w1_row * dg_dw1 + w2_row * dg_dw2;
         let mut b_row = c0[2] + w1_row * db_dw1 + w2_row * db_dw2;
 
-        let neg_eps = F32x4::splat(-1e-4);
         let zero4 = F32x4::splat(0.0);
         let c255_4 = F32x4::splat(255.0);
-        let e0_dx4 = F32x4::splat(e0_dx * 4.0);
-        let e1_dx4 = F32x4::splat(e1_dx * 4.0);
-        let e2_dx4 = F32x4::splat(e2_dx * 4.0);
         let dz_dx4 = F32x4::splat(dz_dx * 4.0);
         let dr_dx4 = F32x4::splat(dr_dx * 4.0);
         let dg_dx4 = F32x4::splat(dg_dx * 4.0);
@@ -348,14 +343,12 @@ impl Framebuffer {
 
         let x0u = x0 as usize;
         let x1u = x1 as usize;
-        let max_dx = x1u - x0u;
-        let inv_e = [
-            Self::prep_inv_edx(e0_dx),
-            Self::prep_inv_edx(e1_dx),
-            Self::prep_inv_edx(e2_dx),
-        ];
+        let Some(mut coverage) = TriCoverage::new(p0, p1, p2, y0) else {
+            return;
+        };
         for y in y0..=y1 {
-            if let Some((s0, s1)) = Self::scanline_dx_span(w0_row, w1_row, w2_row, inv_e, max_dx) {
+            if let Some((sx0, sx1)) = coverage.next_span(x0, x1) {
+                let (s0, s1) = (sx0 - x0u, sx1 - x0u);
                 let row = y as usize * self.w;
                 let z_slice = &mut self.zbuf[row + x0u..=row + x1u];
                 let rgb_slice = &mut self.rgb[(row + x0u) * 3..(row + x1u + 1) * 3];
@@ -363,17 +356,13 @@ impl Framebuffer {
                 let mut dx = s0;
                 let end = s1 + 1;
                 if dx + 4 <= end {
-                    let mut w0_v = F32x4::step_from(w0_row + dxf * e0_dx, e0_dx);
-                    let mut w1_v = F32x4::step_from(w1_row + dxf * e1_dx, e1_dx);
-                    let mut w2_v = F32x4::step_from(w2_row + dxf * e2_dx, e2_dx);
                     let mut z_v = F32x4::step_from(z_row + dxf * dz_dx, dz_dx);
                     let mut r_v = F32x4::step_from(r_row + dxf * dr_dx, dr_dx);
                     let mut g_v = F32x4::step_from(g_row + dxf * dg_dx, dg_dx);
                     let mut b_v = F32x4::step_from(b_row + dxf * db_dx, db_dx);
                     while dx + 4 <= end {
-                        let inside = w0_v.ge(neg_eps).and(w1_v.ge(neg_eps)).and(w2_v.ge(neg_eps));
                         let zcur = F32x4::load_slice(&z_slice[dx..dx + 4]);
-                        let pass = inside.and(z_v.lt(zcur));
+                        let pass = z_v.lt(zcur);
                         let mask = pass.bitmask();
                         if mask != 0 {
                             if mask == 0xF {
@@ -410,9 +399,6 @@ impl Framebuffer {
                                 }
                             }
                         }
-                        w0_v = w0_v + e0_dx4;
-                        w1_v = w1_v + e1_dx4;
-                        w2_v = w2_v + e2_dx4;
                         z_v = z_v + dz_dx4;
                         r_v = r_v + dr_dx4;
                         g_v = g_v + dg_dx4;
@@ -422,24 +408,18 @@ impl Framebuffer {
                 }
                 if dx < end {
                     let tf = dx as f32;
-                    let mut w0 = w0_row + tf * e0_dx;
-                    let mut w1 = w1_row + tf * e1_dx;
-                    let mut w2 = w2_row + tf * e2_dx;
                     let mut z = z_row + tf * dz_dx;
                     let mut r = r_row + tf * dr_dx;
                     let mut g = g_row + tf * dg_dx;
                     let mut b = b_row + tf * db_dx;
                     while dx < end {
-                        if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 && z < z_slice[dx] {
+                        if z < z_slice[dx] {
                             z_slice[dx] = z;
                             let ci = dx * 3;
                             rgb_slice[ci] = r.clamp(0.0, 255.0) as u8;
                             rgb_slice[ci + 1] = g.clamp(0.0, 255.0) as u8;
                             rgb_slice[ci + 2] = b.clamp(0.0, 255.0) as u8;
                         }
-                        w0 += e0_dx;
-                        w1 += e1_dx;
-                        w2 += e2_dx;
                         z += dz_dx;
                         r += dr_dx;
                         g += dg_dx;
@@ -448,9 +428,6 @@ impl Framebuffer {
                     }
                 }
             }
-            w0_row += e0_dy;
-            w1_row += e1_dy;
-            w2_row += e2_dy;
             z_row += dz_dy;
             r_row += dr_dy;
             g_row += dg_dy;
@@ -501,8 +478,6 @@ impl Framebuffer {
         let sign = area.signum();
         let inv_area_s = 1.0 / abs_area;
 
-        let e0_dx = (p1[1] - p2[1]) * sign;
-        let e0_dy = (p2[0] - p1[0]) * sign;
         let e1_dx = (p2[1] - p0[1]) * sign;
         let e1_dy = (p0[0] - p2[0]) * sign;
         let e2_dx = (p0[1] - p1[1]) * sign;
@@ -530,20 +505,15 @@ impl Framebuffer {
 
         let px0 = x0 as f32 + 0.5;
         let py0 = y0 as f32 + 0.5;
-        let mut w0_row = ((p1[0] - px0) * (p2[1] - py0) - (p2[0] - px0) * (p1[1] - py0)) * sign;
-        let mut w1_row = ((p2[0] - px0) * (p0[1] - py0) - (p0[0] - px0) * (p2[1] - py0)) * sign;
-        let mut w2_row = ((p0[0] - px0) * (p1[1] - py0) - (p1[0] - px0) * (p0[1] - py0)) * sign;
+        let w1_row = ((p2[0] - px0) * (p0[1] - py0) - (p0[0] - px0) * (p2[1] - py0)) * sign;
+        let w2_row = ((p0[0] - px0) * (p1[1] - py0) - (p1[0] - px0) * (p0[1] - py0)) * sign;
         let mut z_row = p0[2] + w1_row * dz_dw1 + w2_row * dz_dw2;
         let mut r_row = c0[0] + w1_row * dr_dw1 + w2_row * dr_dw2;
         let mut g_row = c0[1] + w1_row * dg_dw1 + w2_row * dg_dw2;
         let mut b_row = c0[2] + w1_row * db_dw1 + w2_row * db_dw2;
 
-        let neg_eps = F32x4::splat(-1e-4);
         let zero4 = F32x4::splat(0.0);
         let c255_4 = F32x4::splat(255.0);
-        let e0_dx4 = F32x4::splat(e0_dx * 4.0);
-        let e1_dx4 = F32x4::splat(e1_dx * 4.0);
-        let e2_dx4 = F32x4::splat(e2_dx * 4.0);
         let dz_dx4 = F32x4::splat(dz_dx * 4.0);
         let dr_dx4 = F32x4::splat(dr_dx * 4.0);
         let dg_dx4 = F32x4::splat(dg_dx * 4.0);
@@ -551,14 +521,12 @@ impl Framebuffer {
 
         let x0u = x0 as usize;
         let x1u = x1 as usize;
-        let max_dx = x1u - x0u;
-        let inv_e = [
-            Self::prep_inv_edx(e0_dx),
-            Self::prep_inv_edx(e1_dx),
-            Self::prep_inv_edx(e2_dx),
-        ];
+        let Some(mut coverage) = TriCoverage::new(p0, p1, p2, y0) else {
+            return;
+        };
         for y in y0..=y1 {
-            if let Some((s0, s1)) = Self::scanline_dx_span(w0_row, w1_row, w2_row, inv_e, max_dx) {
+            if let Some((sx0, sx1)) = coverage.next_span(x0, x1) {
+                let (s0, s1) = (sx0 - x0u, sx1 - x0u);
                 let row = y as usize * self.w;
                 let z_slice = &self.zbuf[row + x0u..=row + x1u];
                 let rgb_slice = &mut self.rgb[(row + x0u) * 3..(row + x1u + 1) * 3];
@@ -566,17 +534,13 @@ impl Framebuffer {
                 let mut dx = s0;
                 let end = s1 + 1;
                 if dx + 4 <= end {
-                    let mut w0_v = F32x4::step_from(w0_row + dxf * e0_dx, e0_dx);
-                    let mut w1_v = F32x4::step_from(w1_row + dxf * e1_dx, e1_dx);
-                    let mut w2_v = F32x4::step_from(w2_row + dxf * e2_dx, e2_dx);
                     let mut z_v = F32x4::step_from(z_row + dxf * dz_dx, dz_dx);
                     let mut r_v = F32x4::step_from(r_row + dxf * dr_dx, dr_dx);
                     let mut g_v = F32x4::step_from(g_row + dxf * dg_dx, dg_dx);
                     let mut b_v = F32x4::step_from(b_row + dxf * db_dx, db_dx);
                     while dx + 4 <= end {
-                        let inside = w0_v.ge(neg_eps).and(w1_v.ge(neg_eps)).and(w2_v.ge(neg_eps));
                         let zcur = F32x4::load_slice(&z_slice[dx..dx + 4]);
-                        let mask = inside.and(z_v.lt(zcur)).bitmask();
+                        let mask = z_v.lt(zcur).bitmask();
                         if mask != 0 {
                             let ra = r_v.clamp(zero4, c255_4).to_array();
                             let ga = g_v.clamp(zero4, c255_4).to_array();
@@ -596,9 +560,6 @@ impl Framebuffer {
                                 }
                             }
                         }
-                        w0_v = w0_v + e0_dx4;
-                        w1_v = w1_v + e1_dx4;
-                        w2_v = w2_v + e2_dx4;
                         z_v = z_v + dz_dx4;
                         r_v = r_v + dr_dx4;
                         g_v = g_v + dg_dx4;
@@ -608,15 +569,12 @@ impl Framebuffer {
                 }
                 if dx < end {
                     let tf = dx as f32;
-                    let mut w0 = w0_row + tf * e0_dx;
-                    let mut w1 = w1_row + tf * e1_dx;
-                    let mut w2 = w2_row + tf * e2_dx;
                     let mut z = z_row + tf * dz_dx;
                     let mut r = r_row + tf * dr_dx;
                     let mut g = g_row + tf * dg_dx;
                     let mut b = b_row + tf * db_dx;
                     while dx < end {
-                        if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 && z < z_slice[dx] {
+                        if z < z_slice[dx] {
                             let ci = dx * 3;
                             let dr = rgb_slice[ci] as f32;
                             let dg = rgb_slice[ci + 1] as f32;
@@ -628,9 +586,6 @@ impl Framebuffer {
                             rgb_slice[ci + 2] =
                                 (b.clamp(0.0, 255.0) * a + db * inv_a).clamp(0.0, 255.0) as u8;
                         }
-                        w0 += e0_dx;
-                        w1 += e1_dx;
-                        w2 += e2_dx;
                         z += dz_dx;
                         r += dr_dx;
                         g += dg_dx;
@@ -639,9 +594,6 @@ impl Framebuffer {
                     }
                 }
             }
-            w0_row += e0_dy;
-            w1_row += e1_dy;
-            w2_row += e2_dy;
             z_row += dz_dy;
             r_row += dr_dy;
             g_row += dg_dy;
@@ -804,6 +756,30 @@ mod look_at_camera_tests {
     }
 
     #[test]
+    fn vertex_colors_blend_across_a_face() {
+        // Blue corners at the bottom, red at the top: the front face is a gradient, not
+        // one colour averaged from its four corners.
+        let mut mesh = make_box(1.0, 1.0, 1.0, 0);
+        for fi in 0..mesh.faces.len() {
+            let colors = mesh.faces[fi].verts.iter()
+                .map(|&v| if mesh.verts[v].z > 0.0 { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 0.0, 1.0, 1.0] })
+                .collect();
+            mesh.faces[fi].colors = colors;
+        }
+        render_view_png_bytes(&mesh, 256, "front").unwrap();
+        RENDER_POOL.with(|pool| {
+            let fb = pool.borrow();
+            let rows: Vec<usize> = (0..fb.h).filter(|&y| fb.zbuf[y * fb.w + fb.w / 2] < 2.0).collect();
+            let rgb = |y: usize| {
+                let i = (y * fb.w + fb.w / 2) * 3;
+                [fb.rgb[i], fb.rgb[i + 1], fb.rgb[i + 2]]
+            };
+            let (top, bottom) = (rgb(rows[4]), rgb(rows[rows.len() - 5]));
+            assert!(top[0] > bottom[0] + 60 && bottom[2] > top[2] + 60, "top {top:?} bottom {bottom:?}");
+        });
+    }
+
+    #[test]
     fn iso_places_the_positive_x_marker_on_the_right() {
         // Looking from (+X, -Y, +Z), +X projects to the right.
         // Render unlike boxes so a horizontal reflection changes the result.
@@ -824,6 +800,58 @@ mod look_at_camera_tests {
             }
             assert!(count[1] > 100 && count[0] > 4 * count[1], "{count:?}");
         });
+    }
+
+    /// Background pixels whose four neighbours are all drawn: holes in a convex solid.
+    fn enclosed_background_pixels() -> Vec<(usize, usize)> {
+        RENDER_POOL.with(|pool| {
+            let fb = pool.borrow();
+            let drawn = |x: usize, y: usize| fb.zbuf[y * fb.w + x] < 2.0;
+            let mut holes = Vec::new();
+            for y in 1..fb.h - 1 {
+                for x in 1..fb.w - 1 {
+                    if !drawn(x, y)
+                        && drawn(x - 1, y)
+                        && drawn(x + 1, y)
+                        && drawn(x, y - 1)
+                        && drawn(x, y + 1)
+                    {
+                        holes.push((x, y));
+                    }
+                }
+            }
+            holes
+        })
+    }
+
+    #[test]
+    fn translucent_diagonal_is_blended_exactly_once_in_either_winding() {
+        let a = [0., 0., 0.5];
+        let b = [9., 0., 0.5];
+        let c = [9., 9., 0.5];
+        let d = [0., 9., 0.5];
+        let black = [0.; 3];
+        RENDER_POOL.with(|pool| {
+            let mut fb = pool.borrow_mut();
+            for triangles in [[[a, b, c], [a, c, d]], [[c, b, a], [d, c, a]]] {
+                fb.reset(9, 9);
+                fb.rgb.fill(200);
+                for [p, q, r] in triangles {
+                    fb.raster_tri_blend(p, q, r, black, black, black, 0.5, (0, 0, 9, 9));
+                }
+                // Uncovered channels stay at 200 and double-blended channels fall to 50.
+                assert!(fb.rgb.iter().all(|&v| v == 100));
+            }
+        });
+    }
+
+    #[test]
+    fn triangles_that_share_an_edge_leave_no_hole_between_them() {
+        // In the 512 px sheet the right view puts the box face's diagonal exactly on pixel
+        // centres (x + y = 523), where both of the face's triangles meet.
+        let mesh = make_box(1.0, 1.0, 1.0, 0);
+        render_quad_png_bytes(&mesh, 512).unwrap();
+        assert_eq!(enclosed_background_pixels(), []);
     }
 
     #[test]
@@ -937,7 +965,8 @@ fn render_framebuffer(
         face_n: Vec3,
         corner_n: [Vec3; 3],
         is_smooth: bool,
-        base: [f32; 3],
+        /// Base colour at each corner, so vertex colours blend across the triangle.
+        base: [[f32; 3]; 3],
         emissive: [f32; 3],
         alpha: f32,
         double_sided: bool,
@@ -956,8 +985,9 @@ fn render_framebuffer(
     for (fi, f) in mesh.faces.iter().enumerate() {
         let n = mesh.face_normal(fi);
         face_normals.push(n);
-        let (mut base_rgb, emissive_rgb, mut alpha, double_sided) =
-            if let Some(mat) = mesh.materials.get(f.mat_id as usize) {
+        let material = mesh.materials.get(f.mat_id as usize);
+        let (base_rgb, emissive_rgb, mut alpha, double_sided) =
+            if let Some(mat) = material {
                 let raw_a = mat.color[3].clamp(0.0, 1.0);
                 let trans = mat.transmission.clamp(0.0, 1.0);
                 // Show transmissive glass/water as translucent in the software preview too.
@@ -976,22 +1006,25 @@ fn render_framebuffer(
             } else {
                 ([0.66, 0.75, 0.86], [0.0, 0.0, 0.0], 1.0, false)
             };
-        if !f.colors.is_empty() && f.colors.len() == f.verts.len() {
+        let has_mat = material.is_some();
+        let has_colors = !f.colors.is_empty() && f.colors.len() == f.verts.len();
+        if has_colors {
             let inv_n = 1.0 / (f.colors.len() as f32);
-            let mut avg = [0.0f32; 4];
-            for c in &f.colors {
-                for k in 0..4 {
-                    avg[k] += c[k].clamp(0.0, 1.0) * inv_n;
-                }
-            }
-            if mesh.materials.get(f.mat_id as usize).is_some() {
-                base_rgb = [base_rgb[0] * avg[0], base_rgb[1] * avg[1], base_rgb[2] * avg[2]];
-                alpha = (alpha * avg[3]).clamp(0.0, 1.0);
-            } else {
-                base_rgb = [avg[0], avg[1], avg[2]];
-                alpha = avg[3].clamp(0.0, 1.0);
-            }
+            let avg_a = f.colors.iter().map(|c| c[3].clamp(0.0, 1.0) * inv_n).sum::<f32>();
+            alpha = if has_mat { (alpha * avg_a).clamp(0.0, 1.0) } else { avg_a };
         }
+        // Vertex colours tint the material at each corner (or replace the default colour).
+        let corner_rgb = |ci: usize| {
+            if !has_colors {
+                return base_rgb;
+            }
+            let c = f.colors[ci].map(|v| v.clamp(0.0, 1.0));
+            if has_mat {
+                [base_rgb[0] * c[0], base_rgb[1] * c[1], base_rgb[2] * c[2]]
+            } else {
+                [c[0], c[1], c[2]]
+            }
+        };
         let is_trans = alpha < 0.995;
         face_translucent.push(is_trans);
         let nv_f = f.verts.len();
@@ -1008,21 +1041,22 @@ fn render_framebuffer(
         if n.len_sq() <= 1e-18 {
             continue;
         }
-        if let Some((ref all_cn, ref cn_offs)) = corner_normals {
-            let cn = &all_cn[cn_offs[fi]..cn_offs[fi + 1]];
-            for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
-                let n0 = cn[ca];
-                let n1 = cn[cb];
-                let n2 = cn[cc];
+        // Keep the original corner index for each attribute, even when a vertex is reused.
+        if has_colors || corner_normals.is_some() {
+            let normals = corner_normals.as_ref().map(|(all, offsets)| {
+                &all[offsets[fi]..offsets[fi + 1]]
+            });
+            for corners in mesh.triangulate_face_corners(fi) {
+                let [n0, n1, n2] = normals.map_or([n; 3], |cn| corners.map(|i| cn[i]));
                 let is_smooth = (n0 - n1).len_sq() > 1e-6
                     || (n0 - n2).len_sq() > 1e-6
                     || (n0 - n).len_sq() > 1e-6;
                 tris.push(RenderTri {
-                    verts: [f.verts[ca], f.verts[cb], f.verts[cc]],
+                    verts: corners.map(|i| f.verts[i]),
                     face_n: n,
                     corner_n: [n0, n1, n2],
                     is_smooth,
-                    base: base_rgb,
+                    base: corners.map(corner_rgb),
                     emissive: emissive_rgb,
                     alpha,
                     double_sided,
@@ -1035,7 +1069,7 @@ fn render_framebuffer(
                     face_n: n,
                     corner_n: [n, n, n],
                     is_smooth: false,
-                    base: base_rgb,
+                    base: [base_rgb; 3],
                     emissive: emissive_rgb,
                     alpha,
                     double_sided,
@@ -1140,25 +1174,25 @@ fn render_framebuffer(
                 }
                 let flip = if back_facing { -1.0 } else { 1.0 };
                 if t.is_smooth {
-                    let shade = |nv: Vec3| -> [f32; 3] {
+                    let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
                         let nv = nv * flip;
                         let ndotk = nv.dot(key_dir).max(0.0);
                         let ndotf = nv.dot(fill_dir).max(0.0);
                         let hemi = 0.5 + 0.5 * nv.z;
                         let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
                         [
-                            ((t.base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
-                            ((t.base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
-                            ((t.base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
+                            ((base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
+                            ((base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
+                            ((base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
                         ]
                     };
                     fb.raster_tri_gouraud(
                         p0,
                         p1,
                         p2,
-                        shade(t.corner_n[0]),
-                        shade(t.corner_n[1]),
-                        shade(t.corner_n[2]),
+                        shade(t.corner_n[0], t.base[0]),
+                        shade(t.corner_n[1], t.base[1]),
+                        shade(t.corner_n[2], t.base[2]),
                         *vp,
                     );
                 } else {
@@ -1167,12 +1201,19 @@ fn render_framebuffer(
                     let ndotf = n.dot(fill_dir).max(0.0);
                     let hemi = 0.5 + 0.5 * n.z;
                     let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
-                    let col = [
-                        ((t.base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0) as u8,
-                        ((t.base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0) as u8,
-                        ((t.base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0) as u8,
-                    ];
-                    fb.raster_tri(p0, p1, p2, col, *vp);
+                    let col = |base: [f32; 3]| {
+                        [
+                            ((base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
+                            ((base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
+                            ((base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
+                        ]
+                    };
+                    if t.base[0] == t.base[1] && t.base[1] == t.base[2] {
+                        fb.raster_tri(p0, p1, p2, col(t.base[0]).map(|c| c as u8), *vp);
+                    } else {
+                        let [c0, c1, c2] = t.base.map(col);
+                        fb.raster_tri_gouraud(p0, p1, p2, c0, c1, c2, *vp);
+                    }
                 }
             }
 
@@ -1195,24 +1236,20 @@ fn render_framebuffer(
                     let p0 = proj_verts[t.verts[0]];
                     let p1 = proj_verts[t.verts[1]];
                     let p2 = proj_verts[t.verts[2]];
-                    let shade = |nv: Vec3| -> [f32; 3] {
+                    let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
                         let nv = nv * flip;
                         let ndotk = nv.dot(key_dir).max(0.0);
                         let ndotf = nv.dot(fill_dir).max(0.0);
                         let hemi = 0.5 + 0.5 * nv.z;
                         let lum = (0.28 + 0.16 * hemi + 0.48 * ndotk + 0.18 * ndotf) as f32;
                         [
-                            ((t.base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
-                            ((t.base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
-                            ((t.base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
+                            ((base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
+                            ((base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
+                            ((base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
                         ]
                     };
-                    let (c0, c1, c2) = if t.is_smooth {
-                        (shade(t.corner_n[0]), shade(t.corner_n[1]), shade(t.corner_n[2]))
-                    } else {
-                        let c = shade(t.face_n);
-                        (c, c, c)
-                    };
+                    let n = if t.is_smooth { t.corner_n } else { [t.face_n; 3] };
+                    let (c0, c1, c2) = (shade(n[0], t.base[0]), shade(n[1], t.base[1]), shade(n[2], t.base[2]));
                     fb.raster_tri_blend(p0, p1, p2, c0, c1, c2, t.alpha, *vp);
                 }
             }

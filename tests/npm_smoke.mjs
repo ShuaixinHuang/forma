@@ -124,7 +124,7 @@ section(flange, 0.0)
     booleanSession.eval("base = box(2,2,2)");
     booleanSession.tx("checkpoint", "clean");
     const shifted = booleanSession.eval(
-      "p = base | add(box(1,1,1) | rot(0,0,0.0000001), at=(1.499999,1,1.5))", { strict: true }
+      "p = base | add(box(1,1,1) | rot(0,0,0.0000001), at=(1.499999,1,1.5))", { strict: false }
     );
     assert.equal(shifted.boolean_approximate, true);
     assert.match(shifted.text, /SCULTA_BOOLEAN_APPROXIMATE/);
@@ -471,6 +471,15 @@ section(flange, 0.0)
     strictFailCode = err.status;
   }
   assert.equal(strictFailCode, 3, "strict invariant violation must exit with code 3");
+
+  const shiftedOut = join(tmp, "shifted.stl");
+  const shiftedCli = spawnSync(process.execPath, [cli, "eval", "--json", "--out", shiftedOut, "-"], {
+    input: "p=box(2,2,2)|add(box(1,1,1)|rot(0,0,0.0000001),at=(1.499999,1,1.5))",
+    encoding: "utf-8",
+  });
+  assert.equal(shiftedCli.status, 3, shiftedCli.stderr);
+  assert.match(JSON.parse(shiftedCli.stdout).error, /invariant violation on 'p': SCULTA_BOOLEAN_APPROXIMATE/);
+  assert.ok(!existsSync(shiftedOut));
 
   // A JSON caller should learn when only the last part was written, even with several outputs.
   for (const command of ["eval", "lint"]) {

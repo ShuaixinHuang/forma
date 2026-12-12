@@ -888,27 +888,17 @@ mod tests {
     #[test]
     fn issue_490_mcp_reports_perturbed_boolean() {
         let code = "p=box(2,2,2)|add(box(1,1,1)|rot(0,0,0.0000001),at=(1.499999,1,1.5))";
-        for strict in [true, false] {
-            let mut scene = Scene::new();
-            let r = handle_tool_call(&mut scene, "eval", &json!({"code":code,"strict":strict}));
-            assert!(
-                !r.is_error && r.text.contains("SCULTA_BOOLEAN_APPROXIMATE"),
-                "{}",
-                r.text
-            );
-            // The session keeps saying so on later evaluations.
-            let next = handle_tool_call(
-                &mut scene,
-                "eval",
-                &json!({"code":"q=box(1,1,1,at=(10,0,0))","strict":strict}),
-            );
-            assert!(
-                !next.is_error && next.text.contains("SCULTA_BOOLEAN_APPROXIMATE"),
-                "{}",
-                next.text
-            );
-        }
+        let marker = "SCULTA_BOOLEAN_APPROXIMATE";
         let mut scene = Scene::new();
+        let strict = handle_tool_call(&mut scene, "eval", &json!({"code":code}));
+        assert!(strict.is_error && strict.text.contains(marker), "{}", strict.text);
+        assert!(scene.part_names().is_empty());
+        let permissive = handle_tool_call(&mut scene, "eval", &json!({"code":code,"strict":false}));
+        assert!(!permissive.is_error && permissive.text.contains(marker), "{}", permissive.text);
+        let next = handle_tool_call(&mut scene, "eval", &json!({"code":"q=box(1,1,1)","strict":true}));
+        assert!(next.is_error && next.text.contains(marker), "{}", next.text);
+        assert!(scene.get_part("q").is_err());
+        scene.undo().expect("undo permissive edit");
         let exact = handle_tool_call(
             &mut scene,
             "eval",

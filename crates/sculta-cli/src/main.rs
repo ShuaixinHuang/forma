@@ -50,7 +50,7 @@ fn print_help() {
          KEY OPTIONS:\n\
            --scene               Export/render/draw ALL named parts together\n\
                                  (default without --scene exports ONLY the last-modified part)\n\
-           --out, -o FILE        Export mesh (.glb, .obj, .stl, .3mf, .step, .blend) or render .png\n\
+           --out, -o FILE        Write a mesh or PNG. Repeat or separate paths with commas for eval and lint.\n\
            --render PNG          Render studio preview PNG (combine with --scene for full assembly)\n\
            --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n\
            --size PX             Preview PNG size in pixels (default: 512)\n\
@@ -318,7 +318,7 @@ fn main() {
     let mut report_disjoint = false;
     let mut as_json = false;
     let mut export_scene = false;
-    let mut out_path: Option<PathBuf> = None;
+    let mut out_paths: Vec<PathBuf> = Vec::new();
     let mut render_path: Option<PathBuf> = None;
     let mut draw_path: Option<PathBuf> = None;
     let mut render_size: usize = 512;
@@ -371,7 +371,14 @@ fn main() {
                 } else if is_draw_cmd {
                     draw_path = Some(PathBuf::from(&args[i + 1]));
                 } else {
-                    out_path = Some(PathBuf::from(&args[i + 1]));
+                    for part in args[i + 1].split(',') {
+                        let p = part.trim();
+                        if p.is_empty() {
+                            eprintln!("ERR: --out list contains an empty path ('{}')", args[i + 1]);
+                            process::exit(2);
+                        }
+                        out_paths.push(PathBuf::from(p));
+                    }
                 }
                 i += 2;
             }
@@ -578,7 +585,7 @@ fn main() {
     match eval_script_typed(&mut scene, dialect, &src) {
         Ok(obs) => {
             let total_objs = scene.part_names().len() + scene.total_instance_count();
-            let wrote_any = out_path.is_some() || render_path.is_some() || draw_path.is_some();
+            let wrote_any = !out_paths.is_empty() || render_path.is_some() || draw_path.is_some();
             if !export_scene && wrote_any && total_objs > 1 {
                 let last = scene.last_part_name().unwrap_or("last");
                 eprintln!(
@@ -603,29 +610,24 @@ fn main() {
                 }
                 process::exit(1);
             };
-            let (mesh_path, direct_png) = match out_path.as_deref() {
-                Some(path) if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) => (None, Some(path)),
-                other => (other, None),
-            };
-            if let Some(out) = mesh_path {
-                if export_scene {
+            for out in out_paths.iter().chain(render_path.iter()) {
+                if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+                    let res = if let Some(ref path) = camera_path {
+                        camera::render(&scene, export_scene, path, out)
+                    } else if export_scene {
+                        scene.render_preview_scene_view(out, render_size, &render_view)
+                    } else {
+                        scene.render_preview_view(out, None, render_size, &render_view)
+                    };
+                    if let Err(e) = res {
+                        fail_output(format!("render failed: {e}"));
+                    }
+                } else if export_scene {
                     if let Err(e) = scene.export_scene_path(out) {
                         fail_output(format!("scene export failed: {e}"));
                     }
                 } else if let Err(e) = scene.export(out, None) {
                     fail_output(format!("export failed: {e}"));
-                }
-            }
-            for png in direct_png.into_iter().chain(render_path.as_deref()) {
-                let res = if let Some(ref path) = camera_path {
-                    camera::render(&scene, export_scene, path, png)
-                } else if export_scene {
-                    scene.render_preview_scene_view(png, render_size, &render_view)
-                } else {
-                    scene.render_preview_view(png, None, render_size, &render_view)
-                };
-                if let Err(e) = res {
-                    fail_output(format!("render failed: {e}"));
                 }
             }
             if let Some(ref svg) = draw_path {

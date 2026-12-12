@@ -28,7 +28,7 @@ function printHelp() {
       `KEY OPTIONS:\n` +
       `  --scene               Export/render/draw ALL named parts together\n` +
       `                        (default without --scene exports ONLY the last-modified part)\n` +
-      `  --out, -o FILE        Export mesh (.glb, .obj, .stl, .3mf, .step, .blend) or render .png\n` +
+      `  --out, -o FILE        Write a mesh or PNG. Repeat or separate paths with commas for eval and lint.\n` +
       `  --render PNG          Render studio preview PNG (combine with --scene for full assembly)\n` +
       `  --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n` +
       `  --size PX             Preview PNG size in pixels (default: 512)\n` +
@@ -133,7 +133,7 @@ async function main() {
   let exportScene = false;
   let pivot = null;
   let smoothDeg = null;
-  let outPath = null;
+  const outPaths = [];
   let renderPath = null;
   let drawPath = null;
   let renderSize = 512;
@@ -157,10 +157,16 @@ async function main() {
     } else if (a === "--unit" || a === "-u") {
       unit = requireVal(args, i++, a, "value (m|cm|mm|um|in|ft)");
     } else if (a === "--out" || a === "-o") {
-      const p = requireVal(args, i++, a, "output path");
-      if (cmd === "render") renderPath = p;
-      else if (cmd === "draw") drawPath = p;
-      else outPath = p;
+      const val = requireVal(args, i++, a, "output path");
+      if (cmd === "render") renderPath = val;
+      else if (cmd === "draw") drawPath = val;
+      else {
+        for (const part of val.split(",")) {
+          const trimmed = part.trim();
+          if (!trimmed) usageErr(`--out list contains an empty path ('${val}')`);
+          outPaths.push(trimmed);
+        }
+      }
     } else if (a === "--render") {
       renderPath = requireVal(args, i++, a, "PNG path");
     } else if (a === "--draw") {
@@ -240,7 +246,7 @@ async function main() {
     const partCount = Object.keys(obs.parts ?? {}).length;
     const instMatch = /\binsts=(\d+)/.exec(obs.text ?? "");
     const totalObjs = partCount + (instMatch ? Number.parseInt(instMatch[1], 10) : 0);
-    const wroteAny = Boolean(outPath || renderPath || drawPath);
+    const wroteAny = outPaths.length > 0 || Boolean(renderPath || drawPath);
     if (!exportScene && wroteAny && totalObjs > 1) {
       process.stderr.write(
         `NOTE: scene has ${totalObjs} objects, but exported/rendered only the last part because --scene was not set. Pass --scene to export/render all ${totalObjs} objects together.\n`
@@ -255,27 +261,21 @@ async function main() {
       }
     }
 
-    const directPng = outPath && extname(outPath).toLowerCase() === ".png";
-    if (outPath && !directPng) {
+    if (renderPath) outPaths.push(renderPath);
+    let pngBytes;
+    for (const outPath of outPaths) {
       const ext = extname(outPath).replace(/^\./, "").toLowerCase();
-      if (exportScene) {
-        if (ext === "blend") {
-          await writeBlendFromGlbBytes(session.exportSceneBytes("glb"), outPath);
-        } else {
-          await writeFile(outPath, session.exportSceneBytes(ext));
-        }
-      } else if (ext === "blend") {
-        await writeBlendFromGlbBytes(session.exportBytes("glb"), outPath);
+      if (ext === "png") {
+        pngBytes ??= exportScene
+          ? session.exportScenePngBytes(renderSize, renderView)
+          : session.exportBytes("png", { size: renderSize, view: renderView });
+        await writeFile(outPath, pngBytes);
       } else {
-        await writeFile(outPath, session.exportBytes(ext));
+        const format = ext === "blend" ? "glb" : ext;
+        const bytes = exportScene ? session.exportSceneBytes(format) : session.exportBytes(format);
+        if (ext === "blend") await writeBlendFromGlbBytes(bytes, outPath);
+        else await writeFile(outPath, bytes);
       }
-    }
-    if (directPng || renderPath) {
-      const pngBytes = exportScene
-        ? session.exportScenePngBytes(renderSize, renderView)
-        : session.exportBytes("png", { size: renderSize, view: renderView });
-      if (directPng) await writeFile(outPath, pngBytes);
-      if (renderPath) await writeFile(renderPath, pngBytes);
     }
     if (drawPath) {
       const svgData = exportScene ? session.exportSceneSvg() : session.exportBytes("svg");

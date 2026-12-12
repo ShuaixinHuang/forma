@@ -309,13 +309,17 @@ section(flange, 0.0)
   const sceneObjText = readFileSync(multiSceneObj, "utf-8");
   assert.ok(sceneObjText.includes("o base") && sceneObjText.includes("o steam"), "CLI --scene .obj exports all parts");
   assert.ok(statSync(multiSceneIsoPng).size > 500 && statSync(multiSceneSvg).size > 500);
+  execFileSync(process.execPath, [
+    cli, "eval", "--scene", "--out", multiSceneGlb, "-o", multiScene3mf,
+    "--out", `${multiSceneStl}, ${multiSceneStep}`,
+  ], { input: multiCode, encoding: "utf-8" });
   for (const p of [multiSceneGlb, multiScene3mf, multiSceneStl, multiSceneStep]) {
-    execFileSync(process.execPath, [cli, "eval", "--scene", "--out", p], {
-      input: multiCode,
-      encoding: "utf-8",
-    });
     assert.ok(statSync(p).size > 200, `CLI --scene export empty: ${p}`);
   }
+  const skipped = join(tmp, "skipped.glb");
+  const empty = spawnSync(process.execPath, [cli, "eval", "--out", skipped, "-o", "bad.stl,"], boxInput);
+  assert.equal(empty.status, 2);
+  assert.equal(existsSync(skipped), false);
   for (const scene of [false, true]) {
     const direct = join(tmp, scene ? "direct-scene.png" : "direct-part.png");
     const rendered = join(tmp, scene ? "rendered-scene.png" : "rendered-part.png");

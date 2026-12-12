@@ -686,6 +686,41 @@ section(flange, 0.0)
   assert.equal(existsSync(invalidPreviewGlb), false);
   assert.equal(existsSync(invalidPreview), false);
 
+  // A wrong-typed argument is refused instead of meaning the default; null means "not given".
+  const typesPng = join(tmp, "types.png");
+  const typesReqs = [
+    { name: "eval", arguments: { code: "a = box(1, 1, 1)\nb = sphere(0.5, at=(3, 0, 0))" } },
+    { name: "export", arguments: { path: typesPng, scene: "true" } },
+    { name: "export", arguments: { path: typesPng, size: "64" } },
+    { name: "inspect", arguments: { lint: "true" } },
+    { name: "tx", arguments: { action: "checkpoint", tag: 7 } },
+    { name: "eval", arguments: { code: "r = box(4, 4, 4) | cut(box(3, 3, 3)) | add(sphere(0.5))", strict: "false" } },
+    { name: "export", arguments: { path: typesPng, scene: null, size: null, view: null, part: null } },
+  ].map((params, i) => ({ jsonrpc: "2.0", id: i + 1, method: "tools/call", params }));
+  const runTypes = (cmd, argv) => {
+    rmSync(typesPng, { force: true });
+    const run = spawnSync(cmd, argv, {
+      input: typesReqs.map((r) => JSON.stringify(r)).join("\n") + "\n",
+      encoding: "utf-8",
+    });
+    return run.stdout.trim().split("\n").map((l) => JSON.parse(l).result);
+  };
+  const typesExpected = [
+    `ERR: 'scene' must be a boolean, got "true"`,
+    `ERR: 'size' must be an integer, got "64"`,
+    `ERR: 'lint' must be a boolean, got "true"`,
+    "ERR: 'tag' must be a string, got 7",
+    `ERR: 'strict' must be a boolean, got "false"`,
+  ];
+  const wasmTypes = runTypes(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs")]);
+  assert.deepEqual(wasmTypes.slice(1, 6).map((r) => [r.isError, r.content[0].text]), typesExpected.map((t) => [true, t]));
+  assert.equal(wasmTypes[6].isError, false, wasmTypes[6].content[0].text);
+  assert.ok(wasmTypes[6].content[0].text.includes("512x512"), wasmTypes[6].content[0].text);
+  if (existsSync(nativeMcp)) {
+    const nativeTypes = runTypes(nativeMcp, []);
+    assert.deepEqual(nativeTypes.map((r) => r.content[0].text.split("\n")[0].replace(/\[[\d.]+ms\]/, "")).slice(1),
+      wasmTypes.map((r) => r.content[0].text.split("\n")[0].replace(/\[[\d.]+ms\]/, "")).slice(1));
+  }
   // Issue #144, #168, #171: tagless rollback, stale render preserved on PNG write error, clamped preview size text
   const mcpRegDir = join(tmp, "mcp-regressions");
   mkdirSync(mcpRegDir, { recursive: true });

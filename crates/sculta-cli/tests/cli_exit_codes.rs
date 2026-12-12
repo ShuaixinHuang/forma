@@ -237,3 +237,36 @@ fn render_and_draw_paths_with_the_wrong_extension_are_rejected() {
     assert!(std::fs::read_to_string(dir.join("ok.Svg")).unwrap().contains("<svg"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn preview_options_and_dash_prefixed_scripts() {
+    for args in [
+        ["eval", "--out", "--json"],
+        ["eval", "--view", "-o"],
+        ["eval", "--size", "4294967296"],
+    ] {
+        let (code, _, stderr) = run_sculta(&args, "");
+        assert_eq!(code, 2, "{args:?} {stderr}");
+        assert!(stderr.contains(args[1]), "{stderr}");
+    }
+
+    let dir = std::env::temp_dir().join(format!("sculta-cli-options-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("-part.sculta"), "a=box(1,2,3)\nb=box(1,1,1)|move(3,0,0)").unwrap();
+    for scene in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sculta"));
+        cmd.current_dir(&dir).arg("eval");
+        if scene {
+            cmd.arg("--scene");
+        }
+        let r = cmd.args([
+            "--size", "192", "--view", "top", "--out", "direct.PNG", "--render", "reference.png",
+            "--", "-part.sculta",
+        ]).output().unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        let direct = std::fs::read(dir.join("direct.PNG")).unwrap();
+        assert_eq!(&direct[16..20], &192u32.to_be_bytes());
+        assert_eq!(direct, std::fs::read(dir.join("reference.png")).unwrap());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

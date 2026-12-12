@@ -144,6 +144,18 @@ section(flange, 0.0)
   s.tx("undo");
   assert.doesNotMatch(s.inspect().text, /unit=mm/);
   s.free();
+  // JavaScript numbers must not wrap or truncate as they cross the WASM u32 boundary.
+  const previewSession = engine.createSession();
+  try {
+    previewSession.eval("part = box(1,1,1)");
+    assert.throws(() => previewSession.exportBytes("png", { size: 0x1_0000_0080 }), /32-bit integer/);
+    assert.throws(() => previewSession.exportScenePngBytes(128.5), /32-bit integer/);
+    assert.throws(() => previewSession.exportViewPngBytes({ size: -1, view: "iso" }), /32-bit integer/);
+    const png = Buffer.from(previewSession.exportScenePngBytes(128));
+    assert.equal(png.readUInt32BE(16), 128);
+  } finally {
+    previewSession.free();
+  }
   console.log("PASS 1/5: JS/WASM ESM API (GLB/STEP/3MF/STL/OBJ/PNG/SVG + stateful tx)");
 
   // 1b. Cloudflare Workers / Edge / Browser compatibility (zero node:* imports + WebAssembly.Module + Response + trap recovery)
@@ -304,6 +316,17 @@ section(flange, 0.0)
     });
     assert.ok(statSync(p).size > 200, `CLI --scene export empty: ${p}`);
   }
+  for (const scene of [false, true]) {
+    const direct = join(tmp, scene ? "direct-scene.png" : "direct-part.png");
+    const rendered = join(tmp, scene ? "rendered-scene.png" : "rendered-part.png");
+    const flags = scene ? ["--scene"] : [];
+    execFileSync(process.execPath, [
+      cli, "eval", ...flags, "--out", direct, "--render", rendered, "--size", "128", "--view", "iso",
+    ], { input: multiCode, encoding: "utf-8" });
+    const image = readFileSync(direct);
+    assert.equal(image.readUInt32BE(16), 128);
+    assert.deepEqual(image, readFileSync(rendered));
+  }
   assert.deepEqual(sceneNodeNames(multiSceneGlb), ["base", "steam"]);
   const helpText = execFileSync(process.execPath, [cli, "--help"], { encoding: "utf-8" });
   assert.ok(helpText.includes("KEY OPTIONS:") && helpText.includes("--scene"), "CLI --help explains --scene");
@@ -316,6 +339,21 @@ section(flange, 0.0)
     badFlagCode = err.status;
   }
   assert.equal(badFlagCode, 2, "unknown flag must exit with code 2");
+
+  // An absent option value must not consume the next option.
+  const missingOutPath = spawnSync(process.execPath, [cli, "eval", "--out", "--json"], boxInput);
+  assert.equal(missingOutPath.status, 2, missingOutPath.stderr);
+  assert.match(missingOutPath.stderr, /--out requires output path/);
+  const oversized = spawnSync(process.execPath, [cli, "eval", "--size", "4294967296"], boxInput);
+  assert.equal(oversized.status, 2, oversized.stderr);
+  const dashScript = join(tmp, "-part.sculta");
+  writeFileSync(dashScript, boxInput.input);
+  const dashInput = spawnSync(process.execPath, [cli, "eval", "--json", "--", "-part.sculta"], {
+    cwd: tmp,
+    encoding: "utf-8",
+  });
+  assert.equal(dashInput.status, 0, dashInput.stderr);
+  assert.equal(JSON.parse(dashInput.stdout).ok, true);
 
   // An invalid unit is discovered after stdin has been read and the WASM session opened.
   const invalidUnit = spawnSync(process.execPath, [cli, "eval", "--json", "--unit", "invalid", "-"], {

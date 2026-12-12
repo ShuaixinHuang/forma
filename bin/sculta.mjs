@@ -28,7 +28,7 @@ function printHelp() {
       `KEY OPTIONS:\n` +
       `  --scene               Export/render/draw ALL named parts together\n` +
       `                        (default without --scene exports ONLY the last-modified part)\n` +
-      `  --out, -o FILE        Export mesh (.glb, .obj, .stl, .3mf, .step, .blend)\n` +
+      `  --out, -o FILE        Export mesh (.glb, .obj, .stl, .3mf, .step, .blend) or render .png\n` +
       `  --render PNG          Render studio preview PNG (combine with --scene for full assembly)\n` +
       `  --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n` +
       `  --size PX             Preview PNG size in pixels (default: 512)\n` +
@@ -55,10 +55,11 @@ function usageErr(msg) {
 }
 
 function requireVal(args, i, flag, hint) {
-  if (i + 1 >= args.length) {
+  const value = args[i + 1];
+  if (value === undefined || /^(?:--|-[A-Za-z]$)/.test(value)) {
     usageErr(`${flag} requires ${hint}`);
   }
-  return args[i + 1];
+  return value;
 }
 
 async function readStdin() {
@@ -138,9 +139,19 @@ async function main() {
   let renderSize = 512;
   let renderView = "quad";
   let inFile = null;
+  let optionsEnded = false;
 
   for (let i = 1; i < args.length; i++) {
     const a = args[i];
+    if (!optionsEnded && a === "--") {
+      optionsEnded = true;
+      continue;
+    }
+    if (optionsEnded) {
+      if (inFile !== null) usageErr(`unexpected extra input file '${a}' (only one script file is accepted)`);
+      inFile = a;
+      continue;
+    }
     if (a === "--dialect" || a === "-d") {
       dialect = requireVal(args, i++, a, "value (pipe|compact)");
     } else if (a === "--unit" || a === "-u") {
@@ -157,8 +168,8 @@ async function main() {
     } else if (a === "--size") {
       const raw = requireVal(args, i++, a, "positive pixel integer");
       const parsed = Number.parseInt(raw, 10);
-      if (!Number.isFinite(parsed) || parsed <= 0 || String(parsed) !== raw.trim()) {
-        usageErr(`invalid --size '${raw}': expected positive integer`);
+      if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 0xffffffff || String(parsed) !== raw.trim()) {
+        usageErr(`invalid --size '${raw}': expected positive integer up to 4294967295`);
       }
       renderSize = parsed;
     } else if (a === "--view") {
@@ -244,7 +255,8 @@ async function main() {
       }
     }
 
-    if (outPath) {
+    const directPng = outPath && extname(outPath).toLowerCase() === ".png";
+    if (outPath && !directPng) {
       const ext = extname(outPath).replace(/^\./, "").toLowerCase();
       if (exportScene) {
         if (ext === "blend") {
@@ -258,11 +270,12 @@ async function main() {
         await writeFile(outPath, session.exportBytes(ext));
       }
     }
-    if (renderPath) {
+    if (directPng || renderPath) {
       const pngBytes = exportScene
         ? session.exportScenePngBytes(renderSize, renderView)
         : session.exportBytes("png", { size: renderSize, view: renderView });
-      await writeFile(renderPath, pngBytes);
+      if (directPng) await writeFile(outPath, pngBytes);
+      if (renderPath) await writeFile(renderPath, pngBytes);
     }
     if (drawPath) {
       const svgData = exportScene ? session.exportSceneSvg() : session.exportBytes("svg");

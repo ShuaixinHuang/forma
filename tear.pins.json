@@ -224,6 +224,12 @@
       "kind": "bug",
       "file": "tests/discarded-mesh.tear.ts",
       "token": "tpbt1_VFBCVAEBsxiADk5zZUMBAAAIAAAAAJrYU50"
+    },
+    {
+      "id": "instance-scales",
+      "kind": "bug",
+      "file": "tests/instance-scales.tear.ts",
+      "token": "tpbt1_VFBCVAEBAxkeFdZKI4UBAAAMAAAAAJPTI14"
     }
   ]
 }

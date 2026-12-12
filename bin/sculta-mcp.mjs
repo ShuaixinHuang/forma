@@ -394,6 +394,13 @@ function unknownArgumentError(tools, name, args) {
   return `ERR: ${name}: unknown argument '${unknown}' (valid: ${Object.keys(valid).sort().join(", ")})`;
 }
 
+function outputTarget(args) {
+  const part = typeof args.part === "string" ? args.part.trim() : "";
+  const isScene = args.scene === true;
+  if (part && isScene) throw new Error("Choose 'part' or 'scene=true' for export, not both");
+  return { part, isScene };
+}
+
 async function handleToolCall(engine, session, name, args) {
   try {
     if (name === "eval") {
@@ -403,6 +410,7 @@ async function handleToolCall(engine, session, name, args) {
       const outPaths = collectEvalOutPaths(args);
       for (const p of outPaths) assertInsideRoots(p, "output path");
       const { size, view } = renderOptions(args, outPaths);
+      const target = outPaths.length ? outputTarget(args) : null;
       const strict = args.strict == null ? true : Boolean(args.strict);
       await preloadLocalAssets(session, args.code);
       const obs = session.eval(args.code, { strict });
@@ -414,9 +422,7 @@ async function handleToolCall(engine, session, name, args) {
       if (outPaths.length === 0) {
         return [false, lines.join("\n"), []];
       }
-      const part = typeof args.part === "string" ? args.part.trim() : "";
-      const isScene = args.scene === true;
-
+      const { part, isScene } = target;
       const pngs = [];
       for (const p of outPaths) {
         try {
@@ -461,8 +467,7 @@ async function handleToolCall(engine, session, name, args) {
     if (name === "export") {
       const paths = collectExportPaths(args);
       for (const p of paths) assertInsideRoots(p, "output path");
-      const part = typeof args.part === "string" ? args.part.trim() : "";
-      const isScene = args.scene === true;
+      const { part, isScene } = outputTarget(args);
       const { size, view } = renderOptions(args, paths);
       const lines = [];
       const pngs = [];

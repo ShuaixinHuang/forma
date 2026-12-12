@@ -759,6 +759,45 @@ section(flange, 0.0)
       regResps[9].result.content[0].text.includes("parts=1"),
     regResps[9].result.content[0].text
   );
+  // An argument the tool does not declare is refused with the valid names, as on native.
+  const argCam = join(tmp, "unknown-arg-cam.png");
+  const argRequests = [
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "eval", arguments: { code: "b = box(1,1,1)" } } },
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "export", arguments: { path: argCam, scene: true, camera: { eye: [3, -4, 2] } } } },
+    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "eval", arguments: { code: "c = box(1,1,1)", stirct: false } } },
+    { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "inspect", arguments: { lnit: true } } },
+    { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "tx", arguments: { action: "checkpoint", name: "v1" } } },
+    { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "inspect", arguments: {} } },
+  ];
+  const runArgMcp = (command, args) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
+      let out = "";
+      child.stdout.on("data", (d) => (out += d.toString()));
+      child.on("error", reject);
+      child.on("close", () => resolve(out.trim().split("\n").map((l) => JSON.parse(l))));
+      child.stdin.write(argRequests.map((r) => JSON.stringify(r)).join("\n") + "\n");
+      child.stdin.end();
+    });
+  const argResps = await runArgMcp(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs")]);
+  const argTexts = argResps.slice(2, 6).map((r) => [r.result.isError, r.result.content[0].text]);
+  assert.deepEqual(argTexts, [
+    [true, "ERR: export: unknown argument 'camera' (valid: part, path, paths, scene, size, view)"],
+    [true, "ERR: eval: unknown argument 'stirct' (valid: code, out, part, scene, size, strict, view)"],
+    [true, "ERR: inspect: unknown argument 'lnit' (valid: lint, part, topic)"],
+    [true, "ERR: tx: unknown argument 'name' (valid: action, tag)"],
+  ]);
+  assert.ok(!existsSync(argCam), "a refused export must not write");
+  assert.ok(argResps[6].result.content[0].text.includes("parts=1"), argResps[6].result.content[0].text);
+  if (existsSync(nativeMcp)) {
+    const nativeArgResps = await runArgMcp(nativeMcp, []);
+    assert.deepEqual(
+      nativeArgResps.slice(2, 6).map((r) => [r.result.isError, r.result.content[0].text]),
+      argTexts
+    );
+  }
+
   console.log("PASS 5/5: MCP stdio server bin/sculta-mcp.mjs (fused eval+out, auto-lint, DAG provenance, inline hints, batch paths[], view, inspect(part+features), delta-first, staleness, --log, native parity, #144/#168/#171)");
 
   // 6. Opt-in --root confinement: refuse writes/loads outside the root (all-or-nothing), follow symlinks (including dangling)

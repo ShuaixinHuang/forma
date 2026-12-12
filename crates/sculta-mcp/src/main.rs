@@ -454,7 +454,34 @@ fn export_paths(
     Ok(ToolOk::with_pngs(lines.join("\n"), pngs))
 }
 
+/// The argument names of each tool, as in `tools_schema()` (a test keeps the two equal).
+const TOOL_ARGUMENTS: &[(&str, &[&str])] = &[
+    ("eval", &["code", "out", "part", "scene", "size", "strict", "view"]),
+    ("inspect", &["lint", "part", "topic"]),
+    ("tx", &["action", "tag"]),
+    ("export", &["part", "path", "paths", "scene", "size", "view"]),
+];
+
+/// Refuse an argument the tool does not declare, so a typo (`stirct`) or an option the tool
+/// does not have (`camera`) is an error instead of being ignored.
+fn check_known_arguments(name: &str, args: &Value) -> Result<(), String> {
+    let (Some(given), Some((_, valid))) = (
+        args.as_object(),
+        TOOL_ARGUMENTS.iter().find(|(tool, _)| *tool == name),
+    ) else {
+        return Ok(());
+    };
+    match given.keys().find(|k| !valid.contains(&k.as_str())) {
+        Some(unknown) => Err(format!(
+            "ERR: {name}: unknown argument '{unknown}' (valid: {})",
+            valid.join(", ")
+        )),
+        None => Ok(()),
+    }
+}
+
 fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Result<ToolOk, String> {
+    check_known_arguments(name, args)?;
     match name {
         "eval" => {
             let code = args
@@ -1058,6 +1085,68 @@ mod tests {
         );
         assert!(!mesh.is_error, "{}", mesh.text);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unknown_tool_arguments_are_refused_with_the_valid_names() {
+        let tmp = std::env::temp_dir().join(format!("sculta-mcp-unknown-args-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut scene = Scene::new();
+        let r = handle_tool_call(&mut scene, "eval", &json!({ "code": "b = box(1, 1, 1)" }));
+        assert!(!r.is_error, "{}", r.text);
+
+        // A camera the tool does not take must not render the default view and answer OK.
+        let cam = tmp.join("cam.png");
+        let r = handle_tool_call(
+            &mut scene,
+            "export",
+            &json!({ "path": cam, "scene": true, "camera": { "eye": [3, -4, 2], "target": [0, 0, 0] } }),
+        );
+        assert!(r.is_error, "{}", r.text);
+        assert_eq!(
+            r.text,
+            "ERR: export: unknown argument 'camera' (valid: part, path, paths, scene, size, view)"
+        );
+        assert!(!cam.exists());
+
+        // A typo is refused before the code runs.
+        let r = handle_tool_call(&mut scene, "eval", &json!({ "code": "c = box(1, 1, 1)", "stirct": false }));
+        assert_eq!(
+            r.text,
+            "ERR: eval: unknown argument 'stirct' (valid: code, out, part, scene, size, strict, view)"
+        );
+        assert_eq!(scene.part_names().len(), 1);
+        let r = handle_tool_call(&mut scene, "inspect", &json!({ "lnit": true }));
+        assert_eq!(r.text, "ERR: inspect: unknown argument 'lnit' (valid: lint, part, topic)");
+        let r = handle_tool_call(&mut scene, "tx", &json!({ "action": "checkpoint", "name": "v1" }));
+        assert_eq!(r.text, "ERR: tx: unknown argument 'name' (valid: action, tag)");
+        assert!(scene.rollback_latest().is_err(), "the refused call must not save a checkpoint");
+
+        // The table the check reads is the schema clients see.
+        let schema = tools_schema();
+        let tools = schema.as_array().unwrap();
+        assert_eq!(tools.len(), TOOL_ARGUMENTS.len());
+        for (tool, names) in TOOL_ARGUMENTS {
+            let props = tools.iter().find(|t| t["name"] == *tool).unwrap()["inputSchema"]["properties"]
+                .as_object()
+                .unwrap();
+            let declared: Vec<&str> = props.keys().map(String::as_str).collect();
+            assert_eq!(declared, *names, "{tool}");
+        }
+
+        // Every declared argument is still accepted.
+        let png = tmp.join("all.png");
+        for (tool, args) in [
+            ("eval", json!({ "code": "d = box(1, 1, 1, at=(3, 0, 0))", "strict": true, "out": [png], "part": "d", "scene": false, "size": 64, "view": "iso" })),
+            ("export", json!({ "path": png, "paths": [png], "part": "d", "scene": false, "size": 64, "view": "top" })),
+            ("inspect", json!({ "part": "d", "lint": false })),
+            ("inspect", json!({ "topic": "uv" })),
+            ("tx", json!({ "action": "checkpoint", "tag": "t" })),
+        ] {
+            let r = handle_tool_call(&mut scene, tool, &args);
+            assert!(!r.is_error, "{tool} {args}: {}", r.text);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

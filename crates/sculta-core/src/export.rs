@@ -2846,7 +2846,14 @@ pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), St
     let mut result = None;
     for bin in &candidates {
         match Command::new(bin)
-            .args(["--background", "--factory-startup", "--python-expr", &py])
+            .args([
+                "--background",
+                "--factory-startup",
+                "--python-exit-code",
+                "1",
+                "--python-expr",
+                &py,
+            ])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()

@@ -738,6 +738,46 @@ mod look_at_camera_tests {
     }
 
     #[test]
+    fn coplanar_translucent_faces_blend_in_one_order_across_their_overlap() {
+        // Two translucent boxes overlap by half: their top faces share the plane z = 0.5.
+        let mut mesh = PolyMesh::new();
+        for (dx, rgb) in [(0.0, [0.3, 0.5, 0.8]), (0.5, [0.93, 0.6, 0.2])] {
+            let mut part = make_box(1.0, 1.0, 1.0, 0);
+            for p in &mut part.verts {
+                p.x += dx;
+            }
+            let mat = part.add_material(crate::mesh::Material {
+                color: [rgb[0], rgb[1], rgb[2], 0.55],
+                ..crate::mesh::Material::default()
+            });
+            for f in &mut part.faces {
+                f.mat_id = mat;
+            }
+            mesh.append_mesh(&part);
+        }
+        let c = Camera { eye: [3.5, -5., 3.5], target: [0.25, 0., 0.], up: [0., 0., 1.],
+            width: 400, height: 300, ortho_height: Some(2.6), fov_y_degrees: None };
+        render_camera_png_bytes(&mesh, &c).unwrap();
+        let frame = Frame::new(&c, &mesh).unwrap();
+        RENDER_POOL.with(|pool| {
+            let fb = pool.borrow();
+            // Colours at points spread over the overlap, kept away from its edges.
+            let samples: Vec<[u8; 3]> = (1..8).flat_map(|i| (1..8).map(move |j| (i, j)))
+                .map(|(i, j)| {
+                    let [x, y, _] = frame.project(Vec3::new(0.05 + 0.4 * f64::from(i) / 8.0, -0.45 + 0.9 * f64::from(j) / 8.0, 0.5));
+                    let k = (y as usize * fb.w + x as usize) * 3;
+                    [fb.rgb[k], fb.rgb[k + 1], fb.rgb[k + 2]]
+                })
+                .collect();
+            let spread = (0..3).map(|ch| {
+                let v = samples.iter().map(|s| s[ch]);
+                v.clone().max().unwrap_or(0) - v.min().unwrap_or(0)
+            }).max().unwrap_or(0);
+            assert!(spread <= 8, "colour spread {spread} over the overlap: {samples:?}");
+        });
+    }
+
+    #[test]
     fn free_camera_clips_geometry_behind_the_eye() {
         let mesh = make_box(2., 2., 2., 0);
         let mut c = camera();
@@ -962,6 +1002,7 @@ fn render_framebuffer(
     // Pre-extract indexed triangles with face + corner normals & base colors (avoids re-projecting shared verts per face)
     struct RenderTri {
         verts: [usize; 3],
+        face: usize,
         face_n: Vec3,
         corner_n: [Vec3; 3],
         is_smooth: bool,
@@ -980,7 +1021,6 @@ fn render_framebuffer(
 
     let mut tris: Vec<RenderTri> = Vec::with_capacity(mesh.faces.len() * 2);
     let mut face_normals: Vec<Vec3> = Vec::with_capacity(mesh.faces.len());
-    let mut face_translucent: Vec<bool> = Vec::with_capacity(mesh.faces.len());
     let mut edge_runs: Vec<(u64, u32)> = Vec::with_capacity(mesh.faces.len() * 4);
     for (fi, f) in mesh.faces.iter().enumerate() {
         let n = mesh.face_normal(fi);
@@ -1026,7 +1066,6 @@ fn render_framebuffer(
             }
         };
         let is_trans = alpha < 0.995;
-        face_translucent.push(is_trans);
         let nv_f = f.verts.len();
         if !is_trans {
             for i in 0..nv_f {
@@ -1053,6 +1092,7 @@ fn render_framebuffer(
                     || (n0 - n).len_sq() > 1e-6;
                 tris.push(RenderTri {
                     verts: corners.map(|i| f.verts[i]),
+                    face: fi,
                     face_n: n,
                     corner_n: [n0, n1, n2],
                     is_smooth,
@@ -1066,6 +1106,7 @@ fn render_framebuffer(
             for tri in mesh.triangulate_face(fi) {
                 tris.push(RenderTri {
                     verts: tri,
+                    face: fi,
                     face_n: n,
                     corner_n: [n, n, n],
                     is_smooth: false,
@@ -1077,7 +1118,6 @@ fn render_framebuffer(
             }
         }
     }
-    let _ = &face_translucent;
 
     // Collect crisp feature edges (respecting smooth_angle_deg so smooth curved surfaces stay clean)
     edge_runs.sort_unstable_by_key(|&(k, _)| k);
@@ -1164,14 +1204,24 @@ fn render_framebuffer(
                 if back_facing && !t.double_sided {
                     continue;
                 }
+                if t.alpha < 0.995 {
+                    // A single depth keeps overlapping faces from changing blend order
+                    // along their internal diagonals. Triangles are emitted face by face,
+                    // so only the first visible triangle needs to walk the polygon.
+                    let face_z = match translucent_indices.last() {
+                        Some(&(z, prev, _)) if tris[prev].face == t.face => z,
+                        _ => {
+                            let verts = &mesh.faces[t.face].verts;
+                            let sum = verts.iter().map(|&v| f64::from(proj_verts[v][2])).sum::<f64>();
+                            (sum / verts.len() as f64) as f32
+                        }
+                    };
+                    translucent_indices.push((face_z, ti, back_facing));
+                    continue;
+                }
                 let p0 = proj_verts[t.verts[0]];
                 let p1 = proj_verts[t.verts[1]];
                 let p2 = proj_verts[t.verts[2]];
-                if t.alpha < 0.995 {
-                    let avg_z = (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0);
-                    translucent_indices.push((avg_z, ti, back_facing));
-                    continue;
-                }
                 let flip = if back_facing { -1.0 } else { 1.0 };
                 if t.is_smooth {
                     let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
@@ -1228,7 +1278,8 @@ fn render_framebuffer(
             // Back-to-front alpha-blended translucent pass (tested against opaque zbuf)
             if !translucent_indices.is_empty() {
                 translucent_indices.sort_unstable_by(|a, b| {
-                    b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+                    // Keep submission order when two faces have the same depth.
+                    b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
                 });
                 for &(_, ti, back_facing) in &translucent_indices {
                     let t = &tris[ti];

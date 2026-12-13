@@ -855,6 +855,8 @@ section(flange, 0.0)
     assert.equal((await evaluate(1, "a = box(1,1,1)", ["refresh.glb"])).isError, false);
     assert.equal((await evaluate(2, 'b = load("refresh.glb")')).isError, false);
     rmSync(join(tmp, "refresh.glb"));
+    const comment = await evaluate(30, 'v = 1 # load("refresh.glb")');
+    assert.equal(comment.isError, false, comment.content[0].text);
     const missing = await evaluate(3, 'c = load("refresh.glb")');
     assert.equal(missing.isError, true);
     assert.match(missing.content[0].text, /refresh\.glb/);

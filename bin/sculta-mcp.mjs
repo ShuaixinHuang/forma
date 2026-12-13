@@ -377,9 +377,11 @@ function consumedHelperExportNote(session, isScene) {
 const loadedAssets = new WeakMap();
 
 async function preloadLocalAssets(session, code) {
-  const re = /\b(?:load|import)\s*\(\s*(?:(?:path|file)\s*=\s*)?["']([^"']+)["']/g;
+  // Skip comments and quoted text before considering literal load/import calls.
+  const re = /#[^\r\n]*|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\b(?:load|import)\s*\(\s*(?:(?:path|file)\s*=\s*)?["']([^"']+)["']/g;
   const seen = new Set();
   for (const m of code.matchAll(re)) {
+    if (m[1] === undefined) continue;
     const key = m[1].trim();
     if (!key || seen.has(key)) continue;
     seen.add(key);

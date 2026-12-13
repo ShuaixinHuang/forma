@@ -373,6 +373,9 @@ function consumedHelperExportNote(session, isScene) {
   return `note: scene includes ${helpers.length} consumed helper(s) [${helpers.join(", ")}]; prefix with '_' or del() to omit`;
 }
 
+// Track only successful preloads for the lifetime of their WASM session.
+const loadedAssets = new WeakMap();
+
 async function preloadLocalAssets(session, code) {
   const re = /\b(?:load|import)\s*\(\s*(?:(?:path|file)\s*=\s*)?["']([^"']+)["']/g;
   const seen = new Set();
@@ -381,12 +384,18 @@ async function preloadLocalAssets(session, code) {
     if (!key || seen.has(key)) continue;
     seen.add(key);
     assertInsideRoots(key, "load() path");
+    let bytes;
     try {
-      const bytes = await readFile(key);
-      session.insertAsset(key, bytes);
-    } catch {
-      // Let Sculta's own load() report missing/invalid files cleanly
+      bytes = await readFile(key);
+    } catch (err) {
+      // Never evaluate against an older copy when refreshing a known asset failed.
+      if (loadedAssets.get(session)?.has(key)) throw err;
+      // A first-time match may be in a comment. Let load() diagnose it if executed.
+      continue;
     }
+    session.insertAsset(key, bytes);
+    if (!loadedAssets.has(session)) loadedAssets.set(session, new Set());
+    loadedAssets.get(session).add(key);
   }
 }
 
